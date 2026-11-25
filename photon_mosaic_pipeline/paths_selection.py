@@ -8,6 +8,8 @@ logger = logging.getLogger(__name__)
 
 _RAWDATA = "rawdata"
 _DERIVATIVES = "derivatives"
+# Folder the pipeline keeps its own logs, configs and staging in
+_PIPELINE_DIR = "photon-mosaic-pipeline"
 # The file each rule declares as its output, relative to the funcimg folder
 # of a session. Each is the last file photon-mosaic writes for that step.
 _RULE_OUTPUTS = {
@@ -54,10 +56,12 @@ def find_raw_data_paths(
         allow_letters_in_sub_ses_values=True,
     )
 
+    # glob, not rglob: merged multi-session staging projects live under
+    # derivatives/ and must not be picked up by a normal run
     raw_data_paths: list[Path] = []
     for pattern in tiff_patterns:
         raw_data_paths.extend(
-            project_path.rglob(f"{_RAWDATA}/sub-*/ses-*/funcimg/{pattern}")
+            project_path.glob(f"{_RAWDATA}/sub-*/ses-*/funcimg/{pattern}")
         )
     raw_data_paths = sorted(set(raw_data_paths))
 
@@ -88,9 +92,30 @@ def find_raw_data_paths(
     return raw_data_paths
 
 
+def get_derivatives_path(config: dict) -> Path:
+    """Folder the pipeline writes its outputs to.
+
+    Parameters
+    ----------
+    config : dict
+        Configuration dictionary. ``derivatives_path`` is used if set,
+        otherwise ``<project_path>/derivatives``.
+
+    Returns
+    -------
+    Path
+        Resolved derivatives folder.
+    """
+    derivatives_path = config.get("derivatives_path") or (
+        Path(config["project_path"]) / _DERIVATIVES
+    )
+    return Path(derivatives_path).resolve()
+
+
 def adapt_paths_to_output_pattern(
     all_selected_tiff_paths: list[Path],
     output_pattern: str,
+    derivatives_path: Path | None = None,
 ) -> list[str]:
     """Convert raw TIFF paths to their expected preprocessed output paths.
 
@@ -103,6 +128,9 @@ def adapt_paths_to_output_pattern(
         Raw TIFF paths, expected to contain a rawdata component.
     output_pattern : str
         String to prepend to the output filename (e.g. ``motion_corrected_``).
+    derivatives_path : Path | None
+        Derivatives folder to write to. Defaults to a ``derivatives``
+        folder next to each path's ``rawdata``.
 
     Returns
     -------
@@ -125,9 +153,11 @@ def adapt_paths_to_output_pattern(
             )
 
         new_filename = f"{output_pattern}{file_path.name}"
+        derivatives = derivatives_path or (
+            Path(*parts[:rawdata_idx]) / _DERIVATIVES
+        )
         output_path = (
-            Path(*parts[:rawdata_idx])
-            / _DERIVATIVES
+            Path(derivatives)
             / Path(*parts[rawdata_idx + 1 : -1])
             / new_filename
         )

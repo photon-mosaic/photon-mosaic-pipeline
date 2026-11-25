@@ -16,8 +16,7 @@ rule motion_correction:
     input:
         tiffs=lambda wildcards: [
             cross_platform_path(
-                project_path
-                / _DERIVATIVES
+                derivatives_path
                 / wildcards.subject_name
                 / wildcards.session_name
                 / "funcimg"
