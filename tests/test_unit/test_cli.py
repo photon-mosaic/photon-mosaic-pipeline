@@ -46,8 +46,8 @@ def test_build_snakemake_command_dry_run(cli_args, snake_test_env):
 # Regression guard for commit 713390e, where the SLURM logging directives were
 # silently replaced by `slurm_extra = "--nodelist=gpu-350-05"`. The tests below
 # encode the contract this function must keep: log flags present, logdir under
-# the project, slurm_extra built from the logdir (NOT a hardcoded nodelist),
-# and rule-level GPU resources excluded from --default-resources.
+# the project, no --output/--error or hardcoded nodelist in slurm_extra, and
+# rule-level GPU resources excluded from --default-resources.
 # ---------------------------------------------------------------------------
 
 
@@ -82,12 +82,15 @@ def test_configure_slurm_enabled_adds_executor_and_logdir(tmp_path):
     assert expected_logdir.is_dir()
 
 
-def test_configure_slurm_extra_uses_logdir_not_nodelist(tmp_path):
-    """slurm_extra must point sbatch --output / --error at the logdir.
+def test_configure_slurm_extra_has_no_output_error_or_nodelist(tmp_path):
+    """slurm_extra must not set sbatch --output / --error or --nodelist.
 
-    Regression guard for 713390e: that commit replaced this assignment with
-    `slurm_extra = "--nodelist=gpu-350-05"`, dropping the logging directives
-    AND pinning every job to one node. Both regressions are caught here.
+    The SLURM executor plugin (>= v1.9.0, snakemake-executor-plugin-slurm
+    #358) rejects --output / --error in slurm_extra, so every job fails to
+    submit. Log location is handled by --slurm-logdir instead.
+
+    Also guards against 713390e, which set
+    `slurm_extra = "--nodelist=gpu-350-05"` and pinned every job to one node.
     """
     config = {
         "use_slurm": True,
@@ -98,11 +101,8 @@ def test_configure_slurm_extra_uses_logdir_not_nodelist(tmp_path):
     cmd = configure_slurm_execution(["snakemake"], config)
 
     resources = cmd[cmd.index("--default-resources") + 1]
-    expected_logdir = (
-        tmp_path / "derivatives" / "photon-mosaic-pipeline" / "logs" / "slurm"
-    )
-    assert f"--output={expected_logdir}/%j_%x.out" in resources
-    assert f"--error={expected_logdir}/%j_%x.err" in resources
+    assert "--output" not in resources
+    assert "--error" not in resources
     assert "--nodelist" not in resources
 
 
