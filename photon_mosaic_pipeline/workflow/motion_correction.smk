@@ -35,7 +35,7 @@ rule motion_correction:
         subject_name="|".join(_subject_names),
         session_name="|".join(_session_names),
     resources:
-        **(slurm_config if config.get("use_slurm") else {}),
+        **slurm_resources("motion_correction"),
     run:
         from photon_mosaic_pipeline.rules.motion_correction_run import (
             run_motion_correction,

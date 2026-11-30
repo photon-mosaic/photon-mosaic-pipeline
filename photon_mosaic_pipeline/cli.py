@@ -386,6 +386,9 @@ def configure_slurm_execution(cmd, config):
         # Skip empty/null values
         if value is None:
             continue
+        # Per-step overrides are applied at rule level in the Snakefile
+        if key == "rules":
+            continue
         # Skip resources that should only be set at rule level
         if key in exclude_from_defaults:
             logger.info(

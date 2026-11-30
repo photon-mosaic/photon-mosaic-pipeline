@@ -147,23 +147,44 @@ split_multitiff: false
 # ============================================================================
 # SLURM Configuration
 # ============================================================================
-# Settings for SLURM job scheduling system
-use_slurm: false
+# Settings for SLURM job scheduling system. Each step (preprocessing,
+# motion_correction, segmentation, neuropil, fluorescence, dff) runs as its own
+# job per session: it gets the defaults below, then its entry under `rules`.
+use_slurm: true
 slurm:
-  slurm_partition: "gpu"  # GPU partition for processing
-  mem_mb: 32000          # Memory allocation in MB
+  # Defaults for every step
+  slurm_partition: "cpu"  # Partition for the steps that need no GPU
+  mem_mb: 16000          # Memory allocation in MB
   tasks: 1               # Number of tasks
   nodes: 1               # Number of nodes to use
 
-  # GPU-specific resources (will be set at rule level, not via --default-resources)
-  # Uncomment and configure as needed:
-  # gpu: 1                 # Number of GPUs to request
-  # gres: "gpu:a100:1"     # Alternative: Generic Resource (GRES) specification
-  # cpus_per_gpu: 4        # CPUs allocated per GPU
-  # tasks_per_gpu: 0       # Tasks per GPU (set to 0 to disable --ntasks-per-gpu and avoid TRES conflicts)
-
-  # Additional SLURM resources that can be specified:
+  # Additional SLURM resources that can be specified, here or per step:
   # runtime: 120           # Walltime limit in minutes
+  # cpus_per_task: 4       # CPUs per job
   # slurm_account: "account_name"  # SLURM account for resource tracking
   # constraint: "feature"  # Node feature requirements
   # mem_mb_per_cpu: 2000   # Memory per CPU (mutually exclusive with mem_mb)
+
+  # Per-step overrides of the defaults. Set a key to null to drop a default.
+  # The memory and time needed grow with the length of the session: these are
+  # starting points, raise them if jobs run out of memory or time.
+  rules:
+    # NoRMCorre runs on the CPU and reads the movie a chunk at a time
+    motion_correction:
+      mem_mb: 64000
+      cpus_per_task: 8
+      # runtime: 720
+    # Segmentation is the only step that can use a GPU. To do so, set
+    # segmentation.settings.device to "cuda" and uncomment one of gpu or gres
+    # (never both: it causes TRES conflicts), e.g.:
+    segmentation:
+      mem_mb: 64000
+      # slurm_partition: "gpu"
+      # gpu: 1                 # Number of GPUs to request
+      # gres: "gpu:a100:1"     # Alternative: a specific GPU model
+      # cpus_per_gpu: 4        # CPUs allocated per GPU
+      # tasks_per_gpu: 0       # Set to 0 to disable --ntasks-per-gpu (avoids TRES conflicts)
+    # Reads the registered movie to extract the traces
+    fluorescence:
+      mem_mb: 32000
+    # preprocessing, neuropil and dff use the defaults

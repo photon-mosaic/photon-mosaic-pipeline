@@ -45,6 +45,20 @@ onstart:
 
 project_path = Path(config["project_path"]).resolve()
 slurm_config = config.get("slurm", {})
+_slurm_defaults = {k: v for k, v in slurm_config.items() if k != "rules"}
+_slurm_rules = slurm_config.get("rules") or {}
+
+
+def slurm_resources(rule_name):
+    """SLURM resources of a rule: the shared defaults, then its overrides.
+
+    An override set to null removes that default for the rule.
+    """
+    if not config.get("use_slurm"):
+        return {}
+    resources = {**_slurm_defaults, **(_slurm_rules.get(rule_name) or {})}
+    return {k: v for k, v in resources.items() if v is not None}
+
 output_pattern = config["preprocessing"]["output_pattern"]
 
 logger.info(f"Project path: {project_path}")
@@ -102,6 +116,14 @@ include: "segmentation.smk"
 include: "neuropil.smk"
 include: "fluorescence.smk"
 include: "dff.smk"
+
+
+_unknown_slurm_rules = set(_slurm_rules) - {r.name for r in workflow.rules}
+if _unknown_slurm_rules:
+    raise ValueError(
+        f"slurm.rules has unknown steps {sorted(_unknown_slurm_rules)}; "
+        f"the steps are {sorted(r.name for r in workflow.rules if r.name != 'all')}"
+    )
 
 
 rule all:

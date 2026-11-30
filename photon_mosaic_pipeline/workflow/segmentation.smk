@@ -20,7 +20,7 @@ rule segmentation:
         subject_name="|".join(_subject_names),
         session_name="|".join(_session_names),
     resources:
-        **(slurm_config if config.get("use_slurm") else {}),
+        **slurm_resources("segmentation"),
     run:
         from photon_mosaic_pipeline.rules.segmentation_run import detect_rois
 
