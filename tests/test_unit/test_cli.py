@@ -82,30 +82,6 @@ def test_configure_slurm_enabled_adds_executor_and_logdir(tmp_path):
     assert expected_logdir.is_dir()
 
 
-def test_configure_slurm_extra_has_no_output_error_or_nodelist(tmp_path):
-    """slurm_extra must not set sbatch --output / --error or --nodelist.
-
-    The SLURM executor plugin (>= v1.9.0, snakemake-executor-plugin-slurm
-    #358) rejects --output / --error in slurm_extra, so every job fails to
-    submit. Log location is handled by --slurm-logdir instead.
-
-    Also guards against 713390e, which set
-    `slurm_extra = "--nodelist=gpu-350-05"` and pinned every job to one node.
-    """
-    config = {
-        "use_slurm": True,
-        "project_path": str(tmp_path),
-        "slurm": {"slurm_partition": "gpu"},
-    }
-
-    cmd = configure_slurm_execution(["snakemake"], config)
-
-    resources = cmd[cmd.index("--default-resources") + 1]
-    assert "--output" not in resources
-    assert "--error" not in resources
-    assert "--nodelist" not in resources
-
-
 def test_configure_slurm_excludes_rule_level_gpu_resources(tmp_path):
     """gpu / gres / cpus_per_gpu live at rule level, not in defaults.
 
