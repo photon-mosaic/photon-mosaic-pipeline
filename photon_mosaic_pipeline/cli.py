@@ -339,50 +339,6 @@ def slurm_log_directory(config):
     return slurm_logdir
 
 
-def inject_slurm_log_paths(config):
-    """Point each rule's ``slurm_extra`` at the SLURM log directory.
-
-    ``slurm_extra`` carries the sbatch ``--output``/``--error`` paths. Rules
-    read their resources from the *written* config file, so this has to happen
-    before the timestamped config is saved -- and it has to reach every rule's
-    block, since there are no default resources to fall back on.
-
-    Parameters
-    ----------
-    config : dict
-        Configuration dictionary. Modified in place.
-    """
-    logger = logging.getLogger(__name__)
-
-    if not config.get("use_slurm", False):
-        return
-
-    slurm_logdir = slurm_log_directory(config)
-
-    # %j = SLURM job ID, %x = job name (rule name)
-    slurm_extra = (
-        f"--output={slurm_logdir}/%j_%x.out "
-        f"--error={slurm_logdir}/%j_%x.err"
-    )
-
-    slurm_config = config.setdefault("slurm", {})
-    rule_blocks = [
-        block
-        for key, block in slurm_config.items()
-        if isinstance(block, dict) and not key.startswith("_")
-    ]
-    # Every rule block, AND the flat keys. A config may be mixed -- some rules
-    # given their own block, the rest still falling back to the flat keys --
-    # which is the natural way to migrate one rule at a time. Injecting only
-    # into the sub-blocks would leave those un-blocked rules with resources but
-    # no --output/--error, so their sbatch logs would silently land in the
-    # working directory.
-    for block in [*rule_blocks, slurm_config]:
-        block["slurm_extra"] = slurm_extra
-
-    logger.info(f"SLURM logs will be saved to: {slurm_logdir}")
-
-
 def configure_slurm_execution(cmd, config):
     """Configure SLURM execution options if enabled.
 
@@ -412,7 +368,10 @@ def configure_slurm_execution(cmd, config):
 
     # Use the dedicated --slurm-logdir flag to configure Snakemake's internal
     # logs
-    cmd.extend(["--slurm-logdir", str(slurm_log_directory(config))])
+    slurm_logdir = slurm_log_directory(config)
+    cmd.extend(["--slurm-logdir", str(slurm_logdir)])
+
+    logger.info(f"SLURM logs will be saved to: {slurm_logdir}")
 
     # No --default-resources: every rule reads its own block from the config
     # (see snakemake_utils.slurm_resources), so there is nothing left for the
@@ -558,10 +517,6 @@ def main():
     # Set up output directories
     project_path = Path(config["project_path"])
     output_dir, logs_dir, configs_dir = setup_output_directories(project_path)
-
-    # Point each rule's slurm_extra at the log directory. Must happen BEFORE
-    # the config is saved: the rules read their resources from that file.
-    inject_slurm_log_paths(config)
 
     # Save timestamped config for reproducibility
     timestamp, config_path = save_timestamped_config(config, configs_dir)

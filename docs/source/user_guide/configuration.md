@@ -163,7 +163,7 @@ slurm:
 
 A rule's own keys win over the shared ones: above, `runtime` is the same everywhere while `mem_mb` differs. Apart from the anchor nothing is inherited — a rule gets exactly what its own block lists — so you never have to switch off something another rule asked for. `slurm_account` is specific to your cluster: replace the placeholder with your own account, or delete the line if your cluster does not need one.
 
-**Every rule needs a block.** A rule with no block of its own asks for nothing except its log paths, and is submitted with whatever your cluster gives it by default. If you add a rule, add its block. (A `slurm:` block written the old way, with no per-rule blocks inside it at all, still applies to every rule, so existing configs keep working — except that `null` values and nested blocks are no longer passed on as resources.)
+**Every rule needs a block.** A rule with no block of its own asks for nothing, and is submitted with whatever your cluster gives it by default. If you add a rule, add its block. (A `slurm:` block written the old way, with no per-rule blocks inside it at all, still applies to every rule, so existing configs keep working — except that `null` values and nested blocks are no longer passed on as resources.)
 
 #### GPU resources: `gpu` vs `gres`
 
