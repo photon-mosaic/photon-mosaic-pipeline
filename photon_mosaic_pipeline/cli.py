@@ -362,15 +362,6 @@ def configure_slurm_execution(cmd, config):
     # Add SLURM-specific arguments
     slurm_config = config.get("slurm", {}).copy()
 
-    # Override slurm_extra to properly set SLURM stdout/stderr paths
-    # This ensures the actual sbatch output/error files go to the correct
-    # location
-    # %j = SLURM job ID, %x = job name (rule name)
-    slurm_config["slurm_extra"] = (
-        f"--output={slurm_logdir}/%j_%x.out "
-        f"--error={slurm_logdir}/%j_%x.err"
-    )
-
     logger.info(f"Configuration loaded: {slurm_config}")
 
     # Resources that should NOT be passed via --default-resources

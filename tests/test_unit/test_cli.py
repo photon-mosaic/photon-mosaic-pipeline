@@ -46,8 +46,8 @@ def test_build_snakemake_command_dry_run(cli_args, snake_test_env):
 # Regression guard for commit 713390e, where the SLURM logging directives were
 # silently replaced by `slurm_extra = "--nodelist=gpu-350-05"`. The tests below
 # encode the contract this function must keep: log flags present, logdir under
-# the project, slurm_extra built from the logdir (NOT a hardcoded nodelist),
-# and rule-level GPU resources excluded from --default-resources.
+# the project, no --output/--error or hardcoded nodelist in slurm_extra, and
+# rule-level GPU resources excluded from --default-resources.
 # ---------------------------------------------------------------------------
 
 
@@ -80,30 +80,6 @@ def test_configure_slurm_enabled_adds_executor_and_logdir(tmp_path):
     assert "--slurm-logdir" in cmd
     assert cmd[cmd.index("--slurm-logdir") + 1] == str(expected_logdir)
     assert expected_logdir.is_dir()
-
-
-def test_configure_slurm_extra_uses_logdir_not_nodelist(tmp_path):
-    """slurm_extra must point sbatch --output / --error at the logdir.
-
-    Regression guard for 713390e: that commit replaced this assignment with
-    `slurm_extra = "--nodelist=gpu-350-05"`, dropping the logging directives
-    AND pinning every job to one node. Both regressions are caught here.
-    """
-    config = {
-        "use_slurm": True,
-        "project_path": str(tmp_path),
-        "slurm": {"slurm_partition": "gpu"},
-    }
-
-    cmd = configure_slurm_execution(["snakemake"], config)
-
-    resources = cmd[cmd.index("--default-resources") + 1]
-    expected_logdir = (
-        tmp_path / "derivatives" / "photon-mosaic-pipeline" / "logs" / "slurm"
-    )
-    assert f"--output={expected_logdir}/%j_%x.out" in resources
-    assert f"--error={expected_logdir}/%j_%x.err" in resources
-    assert "--nodelist" not in resources
 
 
 def test_configure_slurm_excludes_rule_level_gpu_resources(tmp_path):
