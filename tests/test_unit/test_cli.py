@@ -46,8 +46,7 @@ def test_build_snakemake_command_dry_run(cli_args, snake_test_env):
 # Regression guard for commit 713390e, where the SLURM logging directives were
 # silently replaced by `slurm_extra = "--nodelist=gpu-350-05"`. The tests below
 # encode the contract this function must keep: log flags present, logdir under
-# the project, no --output/--error or hardcoded nodelist in slurm_extra, and
-# rule-level GPU resources excluded from --default-resources.
+# the project, and no --default-resources.
 # ---------------------------------------------------------------------------
 
 
@@ -82,29 +81,23 @@ def test_configure_slurm_enabled_adds_executor_and_logdir(tmp_path):
     assert expected_logdir.is_dir()
 
 
-def test_configure_slurm_excludes_rule_level_gpu_resources(tmp_path):
-    """gpu / gres / cpus_per_gpu live at rule level, not in defaults.
+def test_configure_slurm_emits_no_default_resources(tmp_path):
+    """--default-resources must not be passed at all.
 
-    Passing them via --default-resources triggers SLURM TRES conflicts.
-    The function must strip them while keeping other slurm: keys.
+    Every rule reads its own block from the config, so there is nothing for
+    the defaults to supply. Keeping them would be actively harmful: snakemake
+    fills defaults in for any resource a rule does NOT set, silently putting
+    back values a rule deliberately left out.
     """
     config = {
         "use_slurm": True,
         "project_path": str(tmp_path),
         "slurm": {
-            "slurm_partition": "gpu",
-            "mem_mb": 16000,
-            "gpu": 1,
-            "gres": "gpu:1",
-            "cpus_per_gpu": 4,
+            "preprocessing": {"slurm_partition": "cpu"},
+            "suite2p": {"slurm_partition": "gpu", "gres": "gpu:a4500:1"},
         },
     }
 
     cmd = configure_slurm_execution(["snakemake"], config)
 
-    resources = cmd[cmd.index("--default-resources") + 1]
-    assert "slurm_partition='gpu'" in resources
-    assert "mem_mb=16000" in resources
-    assert "gpu=" not in resources
-    assert "gres=" not in resources
-    assert "cpus_per_gpu=" not in resources
+    assert "--default-resources" not in cmd

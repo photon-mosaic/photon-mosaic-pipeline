@@ -315,6 +315,30 @@ def build_snakemake_command(args, config_path):
     return cmd
 
 
+def slurm_log_directory(config):
+    """Return (and create) the directory SLURM job logs are written to.
+
+    Parameters
+    ----------
+    config : dict
+        Configuration dictionary
+
+    Returns
+    -------
+    Path
+        The SLURM log directory.
+    """
+    slurm_logdir = (
+        Path(config["project_path"]).resolve()
+        / "derivatives"
+        / "photon-mosaic-pipeline"
+        / "logs"
+        / "slurm"
+    )
+    ensure_dir(slurm_logdir, mode=0o755, parents=True, exist_ok=True)
+    return slurm_logdir
+
+
 def configure_slurm_execution(cmd, config):
     """Configure SLURM execution options if enabled.
 
@@ -342,65 +366,18 @@ def configure_slurm_execution(cmd, config):
     # Keep SLURM logs after successful job completion
     cmd.append("--slurm-keep-successful-logs")
 
-    # Configure SLURM log directory to persist logs
-    project_path = Path(config["project_path"]).resolve()
-    slurm_logdir = (
-        project_path
-        / "derivatives"
-        / "photon-mosaic-pipeline"
-        / "logs"
-        / "slurm"
-    )
-    ensure_dir(slurm_logdir, mode=0o755, parents=True, exist_ok=True)
-
     # Use the dedicated --slurm-logdir flag to configure Snakemake's internal
     # logs
+    slurm_logdir = slurm_log_directory(config)
     cmd.extend(["--slurm-logdir", str(slurm_logdir)])
 
     logger.info(f"SLURM logs will be saved to: {slurm_logdir}")
 
-    # Add SLURM-specific arguments
-    slurm_config = config.get("slurm", {}).copy()
-
-    logger.info(f"Configuration loaded: {slurm_config}")
-
-    # Resources that should NOT be passed via --default-resources
-    # because they're already set at rule level and may cause conflicts
-    # (particularly gpu-related resources that can trigger TRES conflicts)
-    # Note: tasks_per_gpu is NOT excluded as it's needed
-    # to control --ntasks-per-gpu behavior
-    exclude_from_defaults = {"gpu", "gres", "cpus_per_gpu"}
-
-    # Create default resources string for SLURM by iterating all provided keys
-    default_resources = []
-    for key, value in slurm_config.items():
-        # Skip empty/null values
-        if value is None:
-            continue
-        # Skip resources that should only be set at rule level
-        if key in exclude_from_defaults:
-            logger.info(
-                f"Skipping {key} in --default-resources "
-                f"(set at rule level to avoid conflicts): {value}"
-            )
-            continue
-        # Quote string values so snakemake parses them correctly
-        if isinstance(value, str):
-            default_resources.append(f"{key}='{value}'")
-        # Use lower-case for booleans (true/false)
-        elif isinstance(value, bool):
-            default_resources.append(f"{key}={str(value).lower()}")
-        else:
-            default_resources.append(f"{key}={value}")
-
-        logger.info(f"Using SLURM {key}: {value}")
-
-    if default_resources:
-        # Join all default resources with commas and pass as single argument
-        resources_str = ",".join(default_resources)
-        cmd.extend(["--default-resources", resources_str])
-        logger.info(f"SLURM default resources: {resources_str}")
-
+    # No --default-resources: every rule reads its own block from the config
+    # (see snakemake_utils.slurm_resources), so there is nothing left for the
+    # defaults to supply. Snakemake fills defaults in only for resources a rule
+    # does not set, which would silently reintroduce values a rule left out.
+    logger.info(f"SLURM configuration: {config.get('slurm', {})}")
     logger.info("SLURM executor configured successfully")
     return cmd
 
