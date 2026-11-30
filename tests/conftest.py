@@ -76,8 +76,9 @@ def base_config():
     config["project_path"] = "."
     config["dataset_discovery"]["tiff_patterns"] = ["*.tif"]
     # The test movie is 128 x 128 pixels: non-rigid registration needs more
-    # than one block, and sparsery finds ROIs on it where Cellpose does not.
-    config["motion_correction"]["settings"]["block_size"] = [64, 64]
+    # than one patch, and sparsery finds ROIs on it where Cellpose does not.
+    config["motion_correction"]["settings"]["strides"] = [48, 48]
+    config["motion_correction"]["settings"]["overlaps"] = [16, 16]
     config["segmentation"]["settings"]["algorithm"] = "sparsery"
 
     return config

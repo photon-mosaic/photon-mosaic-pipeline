@@ -33,10 +33,9 @@ The goal of `photon-mosaic-pipeline` is to provide a modular, extensible, and us
 ### Current features
 - Preprocessing: [derotation](https://github.com/neuroinformatics-unit/derotation) and contrast enhancement (see `photon_mosaic_pipeline/preprocessing`).
 - Motion correction, ROI detection, neuropil, fluorescence and dF/F, each as its own step, run with the [photon-mosaic](https://github.com/photon-mosaic/photon-mosaic) API.
-- Its backends for now: [Suite2p](https://github.com/MouseLand/suite2p) for registration and ROI detection, and [Cellpose-SAM](https://github.com/MouseLand/cellpose) for anatomical ROI detection.
+- Its backends for now: [NoRMCorre](https://github.com/flatironinstitute/NoRMCorre) for registration, [Suite2p](https://github.com/MouseLand/suite2p) for ROI detection, and [Cellpose-SAM](https://github.com/MouseLand/cellpose) for anatomical ROI detection.
 
 ### Planned additions
-- Registration using [NoRMCorre](https://github.com/flatironinstitute/NoRMCorre) for non-rigid motion correction.
 - ROI matching using [ROICat](https://github.com/RichieHakim/ROICaT) for inter-session / inter-plane ROI matching.
 - Neuropil subtraction / decontamination: methods from the [AllenSDK](https://allensdk.readthedocs.io/en/latest/allensdk.brain_observatory.r_neuropil.html) and [AST-model](https://github.com/znamlab/2p-preprocess).
 - Spike deconvolution: [OASIS](https://github.com/j-friedrich/OASIS) and [CASCADE](https://github.com/HelmchenLabSoftware/Cascade).

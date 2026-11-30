@@ -74,15 +74,36 @@ motion_correction:
   reader_kwargs:
     sampling_frequency: 10.0  # Sampling rate per plane (Hz)
 
-  method: suite2p  # Motion correction backend
-  # Settings of the backend; the ones left out keep their default
+  # Two-channel data. Replace the reader lines above with one of these:
+  # - ScanImage TIFFs (noop preprocessing only, it keeps the metadata):
+  # reader: read_scan_image_imaging
+  # reader_kwargs: {}
+  # - Plain TIFFs with the channels interleaved frame by frame
+  #   (channels are then named "0" and "1"):
+  # reader: read_multi_tiff_multi_page
+  # reader_kwargs:
+  #   sampling_frequency: 10.0  # Sampling rate per plane (Hz)
+  #   num_channels: 2
+  #   dimension_order: "CZT"  # Channels alternate page by page
+  #
+  # Then pick the channels. The motion is estimated on align_channel_name
+  # (e.g. red, like suite2p's align_by_chan2) and applied to channel_name,
+  # the functional channel every later step uses. The registered align
+  # channel is also saved, in motion_correction_align_channel/.
+  # channel_name: "Channel 1"  # Functional (green) channel
+  # align_channel_name: "Channel 2"  # Channel to align on (red); leave out to align on channel_name
+
+  method: normcorre  # Motion correction backend
+  # Settings of the backend (CaImAn's names); the ones left out keep their default
   settings:
-    nonrigid: true  # Perform non-rigid registration
-    block_size: [128, 128]  # Block size for non-rigid (pixels), smaller than the image
-    # batch_size: 500  # Frames per registration batch
-    # maxregshift: 0.1  # Max shift as fraction of frame size
-    # smooth_sigma: 1.15  # Spatial smoothing for registration
-    # device: "cpu"  # Torch device: "cpu", "cuda" or "mps"
+    nonrigid: true  # Non-rigid (piecewise-rigid) registration, CaImAn pw_rigid
+    max_shifts: [6, 6]  # Largest rigid shift searched for (pixels), (y, x)
+    strides: [96, 96]  # Non-rigid: distance between patch starts (pixels), (y, x)
+    overlaps: [32, 32]  # Non-rigid: overlap between patches (pixels), (y, x)
+    # max_nonrigid_shift: 5  # Max patch deviation from the rigid shift, CaImAn max_deviation_rigid
+    # num_frames_split: 80  # Approximate frames per chunk when building the template
+    # niter_rig: 1  # Number of rigid passes
+    # gSig_filt: [3, 3]  # One-photon data only: high-pass filter width before estimation
 
 # ============================================================================
 # Segmentation Configuration

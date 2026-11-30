@@ -3,12 +3,14 @@ Motion Correction Module
 
 The motion_correction rule:
 - Takes the preprocessed TIFFs of a session, one epoch per TIFF
-- Estimates the motion with the backend in config["motion_correction"]
+- Estimates the motion with the backend in config["motion_correction"],
+  optionally on another channel (align_channel_name) than the functional one
 - Saves the registered movie as a photon-mosaic binary folder, whose
   provenance.json also holds the estimated motion
 
 Input: Preprocessed TIFF files from the preprocessing step
-Output: Registered movie in the motion_correction/ directory
+Output: Registered movie in the motion_correction/ directory, and the
+registered align channel in motion_correction_align_channel/ when it differs
 """
 
 
@@ -39,8 +41,11 @@ rule motion_correction:
             run_motion_correction,
         )
 
+        output_folder = Path(output[0]).resolve().parent
         run_motion_correction(
             input.tiffs,
-            Path(output[0]).resolve().parent,
+            output_folder,
+            align_output_folder=output_folder.parent
+            / "motion_correction_align_channel",
             **config["motion_correction"],
         )

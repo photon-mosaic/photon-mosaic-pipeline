@@ -52,8 +52,8 @@ preprocessing:
 motion_correction:
   reader: read_tiff_imaging  # function of photon_mosaic.extractors
   reader_kwargs:
-    sampling_frequency: 10.0
-  method: suite2p
+    sampling_frequency: 45.0
+  method: normcorre
   settings:
     nonrigid: true
 
@@ -108,12 +108,16 @@ Every output folder can be opened in Python with `photon_mosaic.load(folder)`: `
 #### Reading the TIFFs
 `motion_correction.reader` is the name of the function of `photon_mosaic.extractors` that opens one TIFF, and `reader_kwargs` its extra arguments. A plain TIFF does not store its sampling rate, so `read_tiff_imaging` needs `sampling_frequency`. `read_scan_image_imaging` reads it from the ScanImage metadata, which only the `noop` preprocessing step keeps: the other steps write plain TIFFs.
 
+#### Two channels
+Use a reader that separates the channels: `read_scan_image_imaging` for ScanImage TIFFs, whose channels are named like `"Channel 1"`, or `read_multi_tiff_multi_page` for plain TIFFs whose channels are interleaved (`num_channels: 2`, `dimension_order: "CZT"`, channels named `"0"` and `"1"`). Then set `motion_correction.channel_name` to the functional channel and, to align on another channel as suite2p's `align_by_chan2` does, `motion_correction.align_channel_name` to that channel (e.g. red). The motion is estimated on the align channel and applied to both: the registered functional channel is saved in `motion_correction/` and used by segmentation and traces, the registered align channel in `motion_correction_align_channel/`. `config.yaml` has these as commented-out examples.
+
 #### Settings
-`method` selects the backend of a step (`suite2p` for now) and `settings` holds the backend's settings. The ones you leave out keep their default. The keys under `neuropil`, `fluorescence` and `dff` are the parameters of the matching `RoiAnalyzer` extension. Refer to the [photon-mosaic documentation](https://api.photon-mosaic.org) for the complete lists.
+`method` selects the backend of a step (`normcorre` for motion correction, `suite2p` for segmentation) and `settings` holds the backend's settings. The ones you leave out keep their default. The keys under `neuropil`, `fluorescence` and `dff` are the parameters of the matching `RoiAnalyzer` extension. Refer to the [photon-mosaic documentation](https://api.photon-mosaic.org) for the complete lists.
 
 Two settings to check for your data:
 - `segmentation.settings.fs` is the sampling rate used to bin the movie for detection. Set it to the sampling rate of your data.
-- `device` is `cpu` by default for both motion correction and segmentation. Set it to `cuda` (or `mps`) to use a GPU.
+- `motion_correction.settings.strides` + `overlaps` set the size of the non-rigid patches. Keep them smaller than your field of view so it is split into several patches.
+- `device` is `cpu` by default for segmentation. Set it to `cuda` (or `mps`) to use a GPU.
 
 #### Cell Detection
 `segmentation.settings.algorithm` selects how ROIs are found: `sparsery` and `sourcery` are Suite2p's functional detection, `cellpose` runs Cellpose-SAM on the registered movie.

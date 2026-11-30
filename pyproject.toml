@@ -13,7 +13,9 @@ dependencies = [
   "PyYAML",
   "datashuttle",
   "derotation",
-  "photon-mosaic[suite2p]",
+  # NoRMCorre, and applying a motion to another channel, are not in a
+  # photon-mosaic release yet
+  "photon-mosaic[suite2p,normcorre-registration] @ git+https://github.com/photon-mosaic/photon-mosaic.git@feat/registration-mix-and-match",
   "stiminterp"
 ]
 
