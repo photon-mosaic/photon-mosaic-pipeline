@@ -2,7 +2,7 @@
 # Data Paths Configuration
 # ============================================================================
 # Project base directories
-project_path: ./
+project_path: /ceph/neuroinformatics/neuroinformatics/jsheppard/normcorre-sandra
 
 # ============================================================================
 # Dataset Discovery Configuration
@@ -67,17 +67,16 @@ preprocessing:
 motion_correction:
   # Function of photon_mosaic.extractors that opens one TIFF,
   # e.g. read_tiff_imaging or read_scan_image_imaging
-  reader: read_tiff_imaging
-  # Extra arguments of the reader. A plain TIFF does not store its sampling
-  # rate. read_scan_image_imaging reads it from the ScanImage metadata, which
-  # only the noop preprocessing step keeps.
-  reader_kwargs:
-    sampling_frequency: 10.0  # Sampling rate per plane (Hz)
+  # ScanImage TIFFs: the sampling rate is read from the ScanImage metadata,
+  # which only the noop preprocessing step keeps.
+  reader: read_scan_image_imaging
+  reader_kwargs: {}
 
-  # Two-channel data. Replace the reader lines above with one of these:
-  # - ScanImage TIFFs (noop preprocessing only, it keeps the metadata):
-  # reader: read_scan_image_imaging
-  # reader_kwargs: {}
+  # Other readers:
+  # - Single-channel plain TIFFs, which do not store their sampling rate:
+  # reader: read_tiff_imaging
+  # reader_kwargs:
+  #   sampling_frequency: 10.0  # Sampling rate per plane (Hz)
   # - Plain TIFFs with the channels interleaved frame by frame
   #   (channels are then named "0" and "1"):
   # reader: read_multi_tiff_multi_page
@@ -86,18 +85,19 @@ motion_correction:
   #   num_channels: 2
   #   dimension_order: "CZT"  # Channels alternate page by page
   #
-  # Then pick the channels. The motion is estimated on align_channel_name
-  # (e.g. red, like suite2p's align_by_chan2) and applied to channel_name,
-  # the functional channel every later step uses. The registered align
-  # channel is also saved, in motion_correction_align_channel/.
-  # channel_name: "Channel 1"  # Functional (green) channel
-  # align_channel_name: "Channel 2"  # Channel to align on (red); leave out to align on channel_name
+  # Channels of two-channel data. The motion is estimated on
+  # align_channel_name (red, like suite2p's align_by_chan2) and applied to
+  # channel_name, the functional channel every later step uses. The
+  # registered align channel is also saved, in motion_correction_align_channel/.
+  # Remove both for single-channel data.
+  channel_name: "Channel 1"  # Functional (green) channel
+  align_channel_name: "Channel 2"  # Channel to align on (red)
 
   method: normcorre  # Motion correction backend
   # Settings of the backend (CaImAn's names); the ones left out keep their default
   settings:
     nonrigid: true  # Non-rigid (piecewise-rigid) registration, CaImAn pw_rigid
-    max_shifts: [6, 6]  # Largest rigid shift searched for (pixels), (y, x)
+    max_shifts: [10, 10]  # Largest rigid shift searched for (pixels), (y, x)
     strides: [96, 96]  # Non-rigid: distance between patch starts (pixels), (y, x)
     overlaps: [32, 32]  # Non-rigid: overlap between patches (pixels), (y, x)
     # max_nonrigid_shift: 5  # Max patch deviation from the rigid shift, CaImAn max_deviation_rigid
@@ -113,7 +113,7 @@ segmentation:
   # Settings of the backend; the ones left out keep their default
   settings:
     algorithm: cellpose  # "sparsery", "sourcery" or "cellpose"
-    fs: 10.0  # Sampling rate per plane (Hz), same as the data
+    fs: 45.0  # Sampling rate per plane (Hz), same as the data
     tau: 1.0  # Sensor timescale (1.0 for GCaMP6m)
     # diameter: [12.0, 12.0]  # Expected cell diameter in pixels [y, x]
     # threshold_scaling: 1.0  # ROI detection threshold
