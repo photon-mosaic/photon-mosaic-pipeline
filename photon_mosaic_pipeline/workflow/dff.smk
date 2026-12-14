@@ -12,9 +12,9 @@ Output: roi_analyzer/extensions/df_over_f/df_over_f.npy and f0.npy
 
 rule dff:
     input:
-        previous=session_path(_RULE_OUTPUTS["fluorescence"]),
+        previous=session_path(RULE_OUTPUTS["fluorescence"]),
     output:
-        session_path(_RULE_OUTPUTS["dff"]),
+        session_path(RULE_OUTPUTS["dff"]),
     wildcard_constraints:
         subject_name="|".join(_subject_names),
         session_name="|".join(_session_names),

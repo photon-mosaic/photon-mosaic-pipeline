@@ -13,10 +13,10 @@ Output: RoiAnalyzer with the neuropil extension in roi_analyzer/
 
 rule neuropil:
     input:
-        registered=session_path(_RULE_OUTPUTS["motion_correction"]),
-        segmentation=session_path(_RULE_OUTPUTS["segmentation"]),
+        registered=session_path(RULE_OUTPUTS["motion_correction"]),
+        segmentation=session_path(RULE_OUTPUTS["segmentation"]),
     output:
-        session_path(_RULE_OUTPUTS["neuropil"]),
+        session_path(RULE_OUTPUTS["neuropil"]),
     wildcard_constraints:
         subject_name="|".join(_subject_names),
         session_name="|".join(_session_names),

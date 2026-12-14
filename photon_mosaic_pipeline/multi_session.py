@@ -15,9 +15,9 @@ import re
 from pathlib import Path
 
 from photon_mosaic_pipeline.paths_selection import (
-    _DERIVATIVES,
-    _PIPELINE_DIR,
-    _RAWDATA,
+    DERIVATIVES,
+    PIPELINE_DIR,
+    RAWDATA,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,9 +47,9 @@ def find_session_folders(session_args):
     if len(paths) > 1:
         return paths
 
-    rawdata = paths[0] / _RAWDATA
+    rawdata = paths[0] / RAWDATA
     if not rawdata.is_dir():
-        raise FileNotFoundError(f"No {_RAWDATA}/ folder in {paths[0]}")
+        raise FileNotFoundError(f"No {RAWDATA}/ folder in {paths[0]}")
     return sorted(p for p in rawdata.glob("sub-*/ses-*") if p.is_dir())
 
 
@@ -224,14 +224,14 @@ def link_multi_session(session_args, config):
 
     # Links are staged under derivatives/ so rawdata/ is left untouched
     session_name = merged_session_name(session_order)
-    derivatives = main / _DERIVATIVES
+    derivatives = main / DERIVATIVES
     staging = (
         derivatives
-        / _PIPELINE_DIR
+        / PIPELINE_DIR
         / "multisession"
         / f"{subject}_{session_name}"
     )
-    funcimg = staging / _RAWDATA / subject / session_name / "funcimg"
+    funcimg = staging / RAWDATA / subject / session_name / "funcimg"
 
     # Prefix with the zero-padded t-index and session name: the pipeline
     # sorts TIFF paths as strings and appends them as epochs in that order,

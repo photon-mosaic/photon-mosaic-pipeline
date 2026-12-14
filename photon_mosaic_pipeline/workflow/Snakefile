@@ -22,8 +22,8 @@ from photon_mosaic_pipeline.paths_selection import (
     adapt_paths_to_output_pattern,
     set_up_session_targets,
     get_derivatives_path,
-    _RAWDATA,
-    _RULE_OUTPUTS,
+    RAWDATA,
+    RULE_OUTPUTS,
 )
 from photon_mosaic_pipeline.snakemake_utils import cross_platform_path
 import logging
@@ -73,10 +73,10 @@ logger.info(f"Found {len(all_selected_tiff_paths)} TIFF file(s)")
 
 # Wildcard constraints derived from discovered paths
 _subject_names = sorted(
-    {p.parts[p.parts.index(_RAWDATA) + 1] for p in all_selected_tiff_paths}
+    {p.parts[p.parts.index(RAWDATA) + 1] for p in all_selected_tiff_paths}
 )
 _session_names = sorted(
-    {p.parts[p.parts.index(_RAWDATA) + 2] for p in all_selected_tiff_paths}
+    {p.parts[p.parts.index(RAWDATA) + 2] for p in all_selected_tiff_paths}
 )
 
 preproc_targets = adapt_paths_to_output_pattern(

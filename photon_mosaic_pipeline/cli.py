@@ -16,7 +16,7 @@ from photon_mosaic_pipeline import get_snakefile_path
 from photon_mosaic_pipeline.logging_config import ensure_dir
 from photon_mosaic_pipeline.multi_session import link_multi_session
 from photon_mosaic_pipeline.paths_selection import (
-    _PIPELINE_DIR,
+    PIPELINE_DIR,
     get_derivatives_path,
 )
 
@@ -233,7 +233,7 @@ def setup_output_directories(derivatives_path):
     """
     logger = logging.getLogger(__name__)
 
-    output_dir = derivatives_path / _PIPELINE_DIR
+    output_dir = derivatives_path / PIPELINE_DIR
     logger.debug(f"Creating output directory: {output_dir}")
 
     logs_dir = output_dir / "logs"
@@ -366,7 +366,7 @@ def configure_slurm_execution(cmd, config):
 
     # Configure SLURM log directory to persist logs
     slurm_logdir = (
-        get_derivatives_path(config) / _PIPELINE_DIR / "logs" / "slurm"
+        get_derivatives_path(config) / PIPELINE_DIR / "logs" / "slurm"
     )
     ensure_dir(slurm_logdir, mode=0o755, parents=True, exist_ok=True)
 

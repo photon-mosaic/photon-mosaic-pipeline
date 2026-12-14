@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from photon_mosaic_pipeline.paths_selection import (
-    _RULE_OUTPUTS,
+    RULE_OUTPUTS,
     find_raw_data_paths,
     set_up_session_targets,
 )
@@ -93,5 +93,5 @@ def test_set_up_session_targets_once_per_session():
     assert sorted(targets) == sorted(
         str(folder / output)
         for folder in (one, two)
-        for output in _RULE_OUTPUTS.values()
+        for output in RULE_OUTPUTS.values()
     )

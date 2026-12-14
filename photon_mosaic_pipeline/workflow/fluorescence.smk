@@ -13,9 +13,9 @@ Output: roi_analyzer/extensions/fluorescence/fluorescence.npy
 
 rule fluorescence:
     input:
-        previous=session_path(_RULE_OUTPUTS["neuropil"]),
+        previous=session_path(RULE_OUTPUTS["neuropil"]),
     output:
-        session_path(_RULE_OUTPUTS["fluorescence"]),
+        session_path(RULE_OUTPUTS["fluorescence"]),
     wildcard_constraints:
         subject_name="|".join(_subject_names),
         session_name="|".join(_session_names),
