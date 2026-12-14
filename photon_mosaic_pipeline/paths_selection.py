@@ -56,8 +56,6 @@ def find_raw_data_paths(
         allow_letters_in_sub_ses_values=True,
     )
 
-    # glob, not rglob: merged multi-session staging projects live under
-    # derivatives/ and must not be picked up by a normal run
     raw_data_paths: list[Path] = []
     for pattern in tiff_patterns:
         raw_data_paths.extend(
