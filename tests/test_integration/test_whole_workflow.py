@@ -2,6 +2,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import yaml
 
 from photon_mosaic_pipeline import get_snakefile_path
@@ -206,9 +207,14 @@ def test_photon_mosaic_pipeline_cli_multi_session(
     sessions = sorted((workdir / "rawdata" / subject).glob("ses-*"))
     assert len(sessions) == 3
 
+    configfile = snake_test_env["configfile"]
+    config = yaml.safe_load(configfile.read_text())
+    config["split_multitiff"] = True
+    configfile.write_text(yaml.safe_dump(config))
+
     result = run_photon_mosaic_pipeline(
         workdir,
-        snake_test_env["configfile"],
+        configfile,
         extra_args=["--multi-session-path", *map(str, sessions)],
     )
 
@@ -227,6 +233,22 @@ def test_photon_mosaic_pipeline_cli_multi_session(
     funcimg = workdir / "derivatives" / subject / merged / "funcimg"
     traces = funcimg.glob("motion_correction/traces_cached_seg*.raw")
     assert len(list(traces)) == 3
+
+    # split_multitiff cuts the merged traces back into one part per
+    # session. Every session holds the same TIFF, so the parts are equal
+    # and together they are the whole trace.
+    extensions = funcimg / "roi_analyzer" / "extensions"
+    for name, path in [
+        ("fluorescence", extensions / "fluorescence" / "fluorescence.npy"),
+        ("df_over_f", extensions / "df_over_f" / "df_over_f.npy"),
+    ]:
+        whole = np.load(path)
+        parts = [
+            np.load(funcimg / "split_multitiff" / f"{name}_tiff{i}.npy")
+            for i in range(3)
+        ]
+        assert [len(p) for p in parts] == [len(whole) // 3] * 3
+        np.testing.assert_array_equal(np.concatenate(parts), whole)
 
 
 def test_incremental_processing(snake_test_env, data_factory):
