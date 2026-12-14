@@ -15,7 +15,7 @@ Output: Preprocessed TIFF files organized by subject/session
 from pathlib import Path
 from photon_mosaic_pipeline.rules.preprocessing import run_preprocessing
 from photon_mosaic_pipeline.snakemake_utils import cross_platform_path
-from photon_mosaic_pipeline.paths_selection import _RAWDATA, _DERIVATIVES
+from photon_mosaic_pipeline.paths_selection import RAWDATA
 import re
 import logging
 import os
@@ -29,8 +29,8 @@ def _get_raw_tiff_for_wildcards(wildcards):
         (
             p
             for p in all_selected_tiff_paths
-            if p.parts[p.parts.index(_RAWDATA) + 1] == wildcards.subject_name
-            and p.parts[p.parts.index(_RAWDATA) + 2] == wildcards.session_name
+            if p.parts[p.parts.index(RAWDATA) + 1] == wildcards.subject_name
+            and p.parts[p.parts.index(RAWDATA) + 2] == wildcards.session_name
             and p.name == wildcards.tiff
         ),
         None,
@@ -49,8 +49,7 @@ rule preprocessing:
         img=_get_raw_tiff_for_wildcards,
     output:
         processed=cross_platform_path(
-            project_path
-            / _DERIVATIVES
+            derivatives_path
             / "{subject_name}"
             / "{session_name}"
             / "funcimg"
@@ -59,14 +58,13 @@ rule preprocessing:
     params:
         raw_session_folder=lambda wildcards: cross_platform_path(
             project_path
-            / _RAWDATA
+            / RAWDATA
             / wildcards.subject_name
             / wildcards.session_name
             / "funcimg"
         ),
         output_folder=lambda wildcards: cross_platform_path(
-            project_path
-            / _DERIVATIVES
+            derivatives_path
             / wildcards.subject_name
             / wildcards.session_name
             / "funcimg"

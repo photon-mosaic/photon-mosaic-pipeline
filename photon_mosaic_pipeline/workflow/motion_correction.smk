@@ -16,19 +16,18 @@ rule motion_correction:
     input:
         tiffs=lambda wildcards: [
             cross_platform_path(
-                project_path
-                / _DERIVATIVES
+                derivatives_path
                 / wildcards.subject_name
                 / wildcards.session_name
                 / "funcimg"
                 / (output_pattern + p.name)
             )
             for p in all_selected_tiff_paths
-            if p.parts[p.parts.index(_RAWDATA) + 1] == wildcards.subject_name
-            and p.parts[p.parts.index(_RAWDATA) + 2] == wildcards.session_name
+            if p.parts[p.parts.index(RAWDATA) + 1] == wildcards.subject_name
+            and p.parts[p.parts.index(RAWDATA) + 2] == wildcards.session_name
         ],
     output:
-        session_path(_RULE_OUTPUTS["motion_correction"]),
+        session_path(RULE_OUTPUTS["motion_correction"]),
     wildcard_constraints:
         subject_name="|".join(_subject_names),
         session_name="|".join(_session_names),

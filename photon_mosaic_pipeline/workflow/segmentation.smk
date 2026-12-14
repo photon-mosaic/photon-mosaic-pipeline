@@ -13,9 +13,9 @@ Output: ROIs in the segmentation/ directory
 
 rule segmentation:
     input:
-        registered=session_path(_RULE_OUTPUTS["motion_correction"]),
+        registered=session_path(RULE_OUTPUTS["motion_correction"]),
     output:
-        session_path(_RULE_OUTPUTS["segmentation"]),
+        session_path(RULE_OUTPUTS["segmentation"]),
     wildcard_constraints:
         subject_name="|".join(_subject_names),
         session_name="|".join(_session_names),

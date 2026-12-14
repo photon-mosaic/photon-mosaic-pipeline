@@ -2,6 +2,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import yaml
 
 from photon_mosaic_pipeline import get_snakefile_path
@@ -194,6 +195,60 @@ def test_photon_mosaic_pipeline_cli(
         f"photon-mosaic-pipeline CLI run failed:\nSTDOUT:\n{result.stdout}\n"
         f"STDERR:\n{result.stderr}"
     )
+
+
+def test_photon_mosaic_pipeline_cli_multi_session(
+    snake_test_env, run_photon_mosaic_pipeline
+):
+    """Test that --multi-session-path processes several sessions of one
+    subject as a single merged session."""
+    workdir = snake_test_env["workdir"]
+    subject = "sub-005_strain-BALBC_sex-M"
+    sessions = sorted((workdir / "rawdata" / subject).glob("ses-*"))
+    assert len(sessions) == 3
+
+    configfile = snake_test_env["configfile"]
+    config = yaml.safe_load(configfile.read_text())
+    config["split_multitiff"] = True
+    configfile.write_text(yaml.safe_dump(config))
+
+    result = run_photon_mosaic_pipeline(
+        workdir,
+        configfile,
+        extra_args=["--multi-session-path", *map(str, sessions)],
+    )
+
+    assert result.returncode == 0, (
+        f"photon-mosaic-pipeline multi-session run failed:\nSTDOUT:\n"
+        f"{result.stdout}\nSTDERR:\n{result.stderr}"
+    )
+
+    # Only the merged session is processed, not its sessions one by one
+    merged = "ses-001and003and007"
+    check_output_files(workdir, {f"{subject}/{merged}": ["recording.tif"]})
+    for session in sessions:
+        assert not (workdir / "derivatives" / subject / session.name).exists()
+
+    # The motion-corrected movie has one epoch per session
+    funcimg = workdir / "derivatives" / subject / merged / "funcimg"
+    traces = funcimg.glob("motion_correction/traces_cached_seg*.raw")
+    assert len(list(traces)) == 3
+
+    # split_multitiff cuts the merged traces back into one part per
+    # session. Every session holds the same TIFF, so the parts are equal
+    # and together they are the whole trace.
+    extensions = funcimg / "roi_analyzer" / "extensions"
+    for name, path in [
+        ("fluorescence", extensions / "fluorescence" / "fluorescence.npy"),
+        ("df_over_f", extensions / "df_over_f" / "df_over_f.npy"),
+    ]:
+        whole = np.load(path)
+        parts = [
+            np.load(funcimg / "split_multitiff" / f"{name}_tiff{i}.npy")
+            for i in range(3)
+        ]
+        assert [len(p) for p in parts] == [len(whole) // 3] * 3
+        np.testing.assert_array_equal(np.concatenate(parts), whole)
 
 
 def test_incremental_processing(snake_test_env, data_factory):

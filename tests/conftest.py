@@ -19,11 +19,14 @@ from tests.tree_helpers import tree as tree_lines
 
 @pytest.fixture
 def run_photon_mosaic_pipeline():
-    def inner_run_photon_mosaic_pipeline(workdir, configfile, timeout=None):
+    def inner_run_photon_mosaic_pipeline(
+        workdir, configfile, timeout=None, extra_args=()
+    ):
         """Helper function to run photon-mosaic-pipeline CLI with dry-run.
 
         timeout: seconds to wait for the subprocess to complete. If None,
         wait indefinitely (no timeout).
+        extra_args: further CLI arguments, e.g. ``--multi-session-path``.
         """
         cmd = [
             "photon-mosaic-pipeline",
@@ -31,6 +34,7 @@ def run_photon_mosaic_pipeline():
             str(configfile),
             "--log-level",
             "DEBUG",
+            *extra_args,
         ]
 
         result = subprocess.run(

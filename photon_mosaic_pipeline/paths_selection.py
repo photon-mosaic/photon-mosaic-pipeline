@@ -6,11 +6,13 @@ import datashuttle as ds
 
 logger = logging.getLogger(__name__)
 
-_RAWDATA = "rawdata"
-_DERIVATIVES = "derivatives"
+RAWDATA = "rawdata"
+DERIVATIVES = "derivatives"
+# Folder the pipeline keeps its own logs, configs and staging in
+PIPELINE_DIR = "photon-mosaic-pipeline"
 # The file each rule declares as its output, relative to the funcimg folder
 # of a session. Each is the last file photon-mosaic writes for that step.
-_RULE_OUTPUTS = {
+RULE_OUTPUTS = {
     "motion_correction": "motion_correction/si_folder.json",
     "segmentation": "segmentation/segmentation_log.json",
     "neuropil": "roi_analyzer/extensions/neuropil/run_info.json",
@@ -57,7 +59,7 @@ def find_raw_data_paths(
     raw_data_paths: list[Path] = []
     for pattern in tiff_patterns:
         raw_data_paths.extend(
-            project_path.rglob(f"{_RAWDATA}/sub-*/ses-*/funcimg/{pattern}")
+            project_path.glob(f"{RAWDATA}/sub-*/ses-*/funcimg/{pattern}")
         )
     raw_data_paths = sorted(set(raw_data_paths))
 
@@ -66,7 +68,7 @@ def find_raw_data_paths(
             p
             for p in raw_data_paths
             if not any(
-                re.fullmatch(pat, p.parts[p.parts.index(_RAWDATA) + 1])
+                re.fullmatch(pat, p.parts[p.parts.index(RAWDATA) + 1])
                 for pat in exclude_datasets
             )
         ]
@@ -76,21 +78,42 @@ def find_raw_data_paths(
             p
             for p in raw_data_paths
             if not any(
-                re.fullmatch(pat, p.parts[p.parts.index(_RAWDATA) + 2])
+                re.fullmatch(pat, p.parts[p.parts.index(RAWDATA) + 2])
                 for pat in exclude_sessions
             )
         ]
 
     logger.info(
         f"Found {len(raw_data_paths)} TIFF file(s) "
-        f"under {project_path / _RAWDATA}"
+        f"under {project_path / RAWDATA}"
     )
     return raw_data_paths
+
+
+def get_derivatives_path(config: dict) -> Path:
+    """Folder the pipeline writes its outputs to.
+
+    Parameters
+    ----------
+    config : dict
+        Configuration dictionary. ``derivatives_path`` is used if set,
+        otherwise ``<project_path>/derivatives``.
+
+    Returns
+    -------
+    Path
+        Resolved derivatives folder.
+    """
+    derivatives_path = config.get("derivatives_path") or (
+        Path(config["project_path"]) / DERIVATIVES
+    )
+    return Path(derivatives_path).resolve()
 
 
 def adapt_paths_to_output_pattern(
     all_selected_tiff_paths: list[Path],
     output_pattern: str,
+    derivatives_path: Path | None = None,
 ) -> list[str]:
     """Convert raw TIFF paths to their expected preprocessed output paths.
 
@@ -103,6 +126,9 @@ def adapt_paths_to_output_pattern(
         Raw TIFF paths, expected to contain a rawdata component.
     output_pattern : str
         String to prepend to the output filename (e.g. ``motion_corrected_``).
+    derivatives_path : Path | None
+        Derivatives folder to write to. Defaults to a ``derivatives``
+        folder next to each path's ``rawdata``.
 
     Returns
     -------
@@ -118,16 +144,18 @@ def adapt_paths_to_output_pattern(
     for file_path in all_selected_tiff_paths:
         parts = file_path.parts
         try:
-            rawdata_idx = parts.index(_RAWDATA)
+            rawdata_idx = parts.index(RAWDATA)
         except ValueError:
             raise ValueError(
-                f"Expected '{_RAWDATA}' in path but not found: {file_path}"
+                f"Expected '{RAWDATA}' in path but not found: {file_path}"
             )
 
         new_filename = f"{output_pattern}{file_path.name}"
+        derivatives = derivatives_path or (
+            Path(*parts[:rawdata_idx]) / DERIVATIVES
+        )
         output_path = (
-            Path(*parts[:rawdata_idx])
-            / _DERIVATIVES
+            Path(derivatives)
             / Path(*parts[rawdata_idx + 1 : -1])
             / new_filename
         )
@@ -148,11 +176,11 @@ def set_up_session_targets(preproc_targets: list[str]) -> list[str]:
     Returns
     -------
     list[str]
-        One target per rule in ``_RULE_OUTPUTS`` for each session.
+        One target per rule in ``RULE_OUTPUTS`` for each session.
     """
     session_folders = sorted({Path(tiff).parent for tiff in preproc_targets})
     return [
         str(folder / output)
         for folder in session_folders
-        for output in _RULE_OUTPUTS.values()
+        for output in RULE_OUTPUTS.values()
     ]
