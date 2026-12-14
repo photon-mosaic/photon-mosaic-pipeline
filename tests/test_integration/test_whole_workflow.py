@@ -196,6 +196,39 @@ def test_photon_mosaic_pipeline_cli(
     )
 
 
+def test_photon_mosaic_pipeline_cli_multi_session(
+    snake_test_env, run_photon_mosaic_pipeline
+):
+    """Test that --multi-session-path processes several sessions of one
+    subject as a single merged session."""
+    workdir = snake_test_env["workdir"]
+    subject = "sub-005_strain-BALBC_sex-M"
+    sessions = sorted((workdir / "rawdata" / subject).glob("ses-*"))
+    assert len(sessions) == 3
+
+    result = run_photon_mosaic_pipeline(
+        workdir,
+        snake_test_env["configfile"],
+        extra_args=["--multi-session-path", *map(str, sessions)],
+    )
+
+    assert result.returncode == 0, (
+        f"photon-mosaic-pipeline multi-session run failed:\nSTDOUT:\n"
+        f"{result.stdout}\nSTDERR:\n{result.stderr}"
+    )
+
+    # Only the merged session is processed, not its sessions one by one
+    merged = "ses-001and003and007"
+    check_output_files(workdir, {f"{subject}/{merged}": ["recording.tif"]})
+    for session in sessions:
+        assert not (workdir / "derivatives" / subject / session.name).exists()
+
+    # The motion-corrected movie has one epoch per session
+    funcimg = workdir / "derivatives" / subject / merged / "funcimg"
+    traces = funcimg.glob("motion_correction/traces_cached_seg*.raw")
+    assert len(list(traces)) == 3
+
+
 def test_incremental_processing(snake_test_env, data_factory):
     """Test that adding a new TIFF only triggers processing of the new file."""
     # First run: process initial data
