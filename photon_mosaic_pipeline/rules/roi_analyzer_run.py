@@ -93,11 +93,22 @@ def _save_traces_per_tiff(
         The folder where the parts are saved.
     name : str
         The prefix of the saved files.
+
+    Raises
+    ------
+    ValueError
+        If the traces do not have as many frames as the TIFFs together.
     """
     frames_per_tiff = [
         imaging.get_num_frames(epoch_index=i)
         for i in range(imaging.get_num_epochs())
     ]
+    if sum(frames_per_tiff) != len(traces):
+        raise ValueError(
+            f"The traces have {len(traces)} frames but the TIFFs have "
+            f"{sum(frames_per_tiff)} ({frames_per_tiff}), so they cannot "
+            "be split per TIFF."
+        )
     parts = np.split(traces, np.cumsum(frames_per_tiff)[:-1])
     Path(folder).mkdir(exist_ok=True)
     for i, part in enumerate(parts):

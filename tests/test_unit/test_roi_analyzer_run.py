@@ -48,6 +48,20 @@ def test_save_traces_per_tiff_gives_each_tiff_its_own_frames(tmp_path):
     np.testing.assert_array_equal(np.concatenate(parts), traces)
 
 
+@pytest.mark.parametrize("num_frames", [10, 14])
+def test_save_traces_per_tiff_frame_count_mismatch(tmp_path, num_frames):
+    """Traces shorter or longer than the TIFFs together cannot be split
+    correctly, so nothing is saved."""
+    traces = np.zeros((num_frames, 2))
+
+    with pytest.raises(ValueError, match=f"{num_frames} frames"):
+        _save_traces_per_tiff(
+            traces, FakeImaging([3, 5, 4]), tmp_path, "fluorescence"
+        )
+
+    assert not any(tmp_path.iterdir())
+
+
 def test_save_traces_per_tiff_single_tiff(tmp_path):
     """A session of one TIFF is saved whole."""
     traces = np.arange(10).reshape(5, 2)
