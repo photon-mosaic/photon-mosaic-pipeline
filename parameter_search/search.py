@@ -3,10 +3,10 @@
 Tries settings for the pipeline's motion correction, cell detection and trace
 extraction (neuropil, fluorescence, dF/F) on the first frames of a session,
 read in place from its raw TIFFs, scores each run, and saves a report, the
-tables, the figures and the chosen config in the project's NeuroBlueprint
-derivatives folder::
+tables, the figures and the chosen config in a parameter-search folder of
+the project, next to its rawdata and derivatives folders::
 
-    <project>/derivatives/photon-mosaic-pipeline/parameter_search/<subject>_<session>_<date>/
+    <project>/parameter-search/<subject>_<session>_<date>/
         README.md      the report: chosen settings, tables, figures, caveats
         config.yaml    the pipeline's config with the chosen settings
         inputs.yaml    the inputs of this search
@@ -89,6 +89,9 @@ DEFAULT_INPUTS = {
     "num_frames": None,
     # Where the runs are saved
     "output_root": None,
+    # Where the report, tables, figures and chosen config are saved, in a
+    # folder per search. None: the project's parameter-search folder
+    "results_root": None,
     # The pipeline config the settings left out of the runs come from
     "config_path": str(
         REPOSITORY / "photon_mosaic_pipeline" / "workflow" / "config.yaml"
@@ -446,13 +449,11 @@ class Search:
         )
         self.today = time.strftime("%Y-%m-%d")
         self.search_name = f"{self.subject}_{self.session}_{self.today}"
-        self.search_folder = (
-            self.project_path
-            / "derivatives"
-            / "photon-mosaic-pipeline"
-            / "parameter_search"
-            / self.search_name
-        )
+        results_root = self.inputs["results_root"]
+        if results_root is None:
+            # Next to rawdata/ and derivatives/; NeuroBlueprint accepts it
+            results_root = self.project_path / "parameter-search"
+        self.search_folder = Path(results_root) / self.search_name
         self.figures_folder = self.search_folder / "figures"
         self.figures_folder.mkdir(parents=True, exist_ok=True)
         self._imaging = None
