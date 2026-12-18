@@ -2,7 +2,7 @@
 
 Tries settings for the pipeline's motion correction, cell detection and trace
 extraction (neuropil, fluorescence, dF/F) on the first frames of a session,
-read in place from its raw TIFFs, scores each run, and saves a report, the
+read from its raw TIFFs, scores each run, and saves a report, the
 tables, the figures and the chosen config in a parameter-search folder of
 the project, next to its rawdata and derivatives folders::
 
@@ -21,6 +21,10 @@ The stages run in order, each on the chosen run of the one before. Within a
 stage, each run changes one setting from a baseline. Every run uses the
 pipeline's own functions, so the chosen settings behave the same in the
 pipeline.
+
+The frames used are copied once per channel into ``output_root`` and read
+from there: the ScanImage reader reads every frame's header each time it
+opens a file, which is slow for a large file on a network drive.
 
 Finished runs are saved in ``output_root`` and reused, so running the search
 again with ``chosen_*`` set in the inputs only redoes what depends on them.
@@ -51,14 +55,16 @@ import sparse  # noqa: E402
 import yaml  # noqa: E402
 from photon_mosaic import create_roi_analyzer, load  # noqa: E402
 from photon_mosaic.core import Motion  # noqa: E402
-from photon_mosaic.preprocessing import register_motion  # noqa: E402
+from photon_mosaic.preprocessing import (  # noqa: E402
+    compute_motion,
+    register_motion,
+)
 from scipy.stats import skew  # noqa: E402
 
 from photon_mosaic_pipeline.paths_selection import (
     find_raw_data_paths,  # noqa: E402
 )
 from photon_mosaic_pipeline.rules.motion_correction_run import (  # noqa: E402
-    estimate_motion,
     read_session,
 )
 from photon_mosaic_pipeline.rules.roi_analyzer_run import (  # noqa: E402
@@ -89,6 +95,11 @@ DEFAULT_INPUTS = {
     "num_frames": None,
     # Where the runs are saved
     "output_root": None,
+    # Copy the frames used, once per channel, into the runs folder and read
+    # them from there. The ScanImage reader reads every frame's header each
+    # time it opens a file, which is slow for a large file on a network
+    # drive. About 0.5 GB per 1000 frames per channel
+    "copy_frames": True,
     # Where the report, tables, figures and chosen config are saved, in a
     # folder per search. None: the project's parameter-search folder
     "results_root": None,
@@ -456,7 +467,7 @@ class Search:
         self.search_folder = Path(results_root) / self.search_name
         self.figures_folder = self.search_folder / "figures"
         self.figures_folder.mkdir(parents=True, exist_ok=True)
-        self._imaging = None
+        self._imagings = {}
 
     # ---- Inputs, config and session
 
@@ -555,15 +566,44 @@ class Search:
 
     @property
     def imaging(self):
-        """The session, on the channel that is processed, opened once."""
-        if self._imaging is None:
-            self._imaging = read_session(
+        """The session's frames, on the channel that is processed."""
+        return self.channel_imaging(self.inputs["channel_name"])
+
+    def channel_imaging(self, channel_name):
+        """The session's first num_frames frames of one channel (None: the
+        reader's own channel), opened once. With copy_frames, they're copied
+        into the runs folder the first time and read from the copy after.
+        """
+        if channel_name in self._imagings:
+            return self._imagings[channel_name]
+        reader_kwargs = dict(self.mc_config.get("reader_kwargs") or {})
+        if channel_name is not None:
+            reader_kwargs["channel_name"] = channel_name
+
+        def read():
+            return read_session(
                 self.tiff_paths,
                 self.mc_config["reader"],
-                self.mc_config.get("reader_kwargs"),
+                reader_kwargs,
                 self.num_frames,
             )
-        return self._imaging
+
+        if not self.inputs["copy_frames"]:
+            imaging = read()
+        else:
+            label = channel_name or "frames"
+            folder = self.run_root / "frames" / run_name({"channel": label})
+            say(f"Copying the frames of {label}")
+            self.run_once(
+                folder,
+                lambda: read().save(
+                    format="binary", folder=folder, overwrite=True
+                ),
+                {"channel": label},
+            )
+            imaging = load(folder)
+        self._imagings[channel_name] = imaging
+        return imaging
 
     # ---- Runs, reused when they're done
 
@@ -642,16 +682,14 @@ class Search:
             say(f"Motion correction: {name}")
 
             def run():
-                _, motion = estimate_motion(
-                    self.tiff_paths,
-                    reader=self.mc_config["reader"],
-                    reader_kwargs=self.mc_config.get("reader_kwargs"),
-                    method=method,
-                    settings=method_settings,
-                    motion_channel_name=self.mc_config.get(
-                        "motion_channel_name"
-                    ),
-                    num_frames=self.num_frames,
+                # As the pipeline's estimate_motion does, on the frames read
+                # once: the motion of the motion channel
+                reference = self.channel_imaging(
+                    self.mc_config.get("motion_channel_name")
+                    or self.inputs["channel_name"]
+                )
+                motion = compute_motion(
+                    imaging=reference, method=method, settings=method_settings
                 )
                 folder.mkdir(parents=True, exist_ok=True)
                 with open(folder / "motion.pkl", "wb") as file:
@@ -1123,7 +1161,7 @@ class Search:
 
 Run on {self.today} with photon-mosaic {versions[0]} and
 photon-mosaic-pipeline {versions[1]}, on {first_word}{num_frames} frames of
-{len(self.tiff_paths)} TIFF(s), read in place, at {fs:.3f} Hz
+{len(self.tiff_paths)} TIFF(s), at {fs:.3f} Hz
 ({duration:.0f} s):
 
 {tiffs}
