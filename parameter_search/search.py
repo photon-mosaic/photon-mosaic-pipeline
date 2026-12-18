@@ -779,11 +779,22 @@ class Search:
         # Correlation of each sampled frame: dips mark frames that stayed
         # misaligned
         figure, ax = plt.subplots(figsize=(12, 3))
-        for name in self.mc_table.index:
-            ax.plot(runs[name]["correlations"], label=name, lw=0.8)
+        # One colour per run: the default cycle repeats after 10
+        colours = plt.cm.tab20(np.linspace(0, 1, max(len(runs), 2)))
+        for colour, name in zip(colours, self.mc_table.index):
+            ax.plot(
+                runs[name]["correlations"], label=name, lw=0.8, color=colour
+            )
         ax.set_xlabel("sampled frame")
         ax.set_ylabel("correlation with mean")
-        ax.legend(fontsize=6, loc="lower left")
+        # Outside the axes, to the right, so it covers none of the curves
+        ax.legend(
+            fontsize=6,
+            loc="upper left",
+            bbox_to_anchor=(1.01, 1),
+            borderaxespad=0,
+            frameon=False,
+        )
         save_figure(figure, self.figures_folder / "frame_correlation.png")
 
         self._save_chosen_movie()
