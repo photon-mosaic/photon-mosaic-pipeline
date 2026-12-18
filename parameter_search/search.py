@@ -1,0 +1,1306 @@
+"""Search the settings of photon-mosaic-pipeline on the start of one session.
+
+Tries settings for the pipeline's motion correction, cell detection and trace
+extraction (neuropil, fluorescence, dF/F) on the first frames of a session,
+read in place from its raw TIFFs, scores each run, and saves a report, the
+tables, the figures and the chosen config in the project's NeuroBlueprint
+derivatives folder::
+
+    <project>/derivatives/photon-mosaic-pipeline/parameter_search/<subject>_<session>_<date>/
+        README.md      the report: chosen settings, tables, figures, caveats
+        config.yaml    the pipeline's config with the chosen settings
+        inputs.yaml    the inputs of this search
+        motion_correction.csv, detection.csv, traces.csv
+        figures/*.png
+
+Run it with the inputs in a YAML file (see parameter_search/inputs.yaml)::
+
+    python parameter_search/search.py parameter_search/inputs.yaml
+
+The stages run in order, each on the chosen run of the one before. Within a
+stage, each run changes one setting from a baseline. Every run uses the
+pipeline's own functions, so the chosen settings behave the same in the
+pipeline.
+
+Finished runs are saved in ``output_root`` and reused, so running the search
+again with ``chosen_*`` set in the inputs only redoes what depends on them.
+Motion correction saves only each run's motion, a few MB, and scores it on a
+registered view computed as frames are read; only the chosen run's registered
+movie is written out, for detection.
+"""
+
+import argparse
+import itertools
+import json
+import math
+import pickle
+import shutil
+import time
+import warnings
+from importlib.metadata import version
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import sparse  # noqa: E402
+import yaml  # noqa: E402
+from photon_mosaic import create_roi_analyzer, load  # noqa: E402
+from photon_mosaic.core import Motion  # noqa: E402
+from photon_mosaic.preprocessing import register_motion  # noqa: E402
+from scipy.stats import skew  # noqa: E402
+
+from photon_mosaic_pipeline.paths_selection import (
+    find_raw_data_paths,  # noqa: E402
+)
+from photon_mosaic_pipeline.rules.motion_correction_run import (  # noqa: E402
+    estimate_motion,
+    read_session,
+)
+from photon_mosaic_pipeline.rules.roi_analyzer_run import (  # noqa: E402
+    compute_extension,
+    create_analyzer_with_neuropil,
+)
+from photon_mosaic_pipeline.rules.segmentation_run import (  # noqa: E402
+    _common_range,
+    detect_rois,
+)
+
+# photon-mosaic accepts a few settings it doesn't use yet, and only warns: make
+# that an error, so such a run can't silently repeat its base run
+warnings.filterwarnings(
+    "error", message=r".* is not used by the .* backend yet"
+)
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+
+# The inputs and their values when the inputs file leaves them out
+DEFAULT_INPUTS = {
+    # The NeuroBlueprint project of the recording (the folder with rawdata/)
+    "project_path": None,
+    # The session to search on, as its ses- folder name. None: the project's
+    # only session
+    "session": None,
+    # Only use the first num_frames frames of the session. None: every frame
+    "num_frames": None,
+    # Where the runs are saved
+    "output_root": None,
+    # The pipeline config the settings left out of the runs come from
+    "config_path": str(
+        REPOSITORY / "photon_mosaic_pipeline" / "workflow" / "config.yaml"
+    ),
+    # The reader of the TIFFs, and its arguments. None keeps the config's
+    "reader": None,
+    "sampling_frequency": None,
+    "channel_name": None,
+    "motion_channel_name": None,
+    # The torch device for suite2p registration and detection, e.g. "cuda"
+    "device": None,
+    # The image cellpose segments: "max_proj / meanImg", "meanImg" or
+    # "max_proj"
+    "cellpose_img": "max_proj / meanImg",
+    # A region to estimate the motion from, [[y0, y1], [x0, x1]], for one
+    # more run
+    "bounds": None,
+    # The classifier probability above which an ROI counts as a cell
+    "classifier_threshold": 0.5,
+    # The chosen run of each stage, by its name in the report's tables. None:
+    # the best frame correlation, the most cells, and the config's trace
+    # settings
+    "chosen_mc": None,
+    "chosen_seg": None,
+    "chosen_traces": None,
+}
+
+# The config section of each trace step
+CONFIG_KEYS = {
+    "neuropil": "neuropil",
+    "fluorescence": "fluorescence",
+    "df_over_f": "dff",
+}
+
+# Cell counts at these classifier thresholds go in the detection table too
+OTHER_THRESHOLDS = [0.3, 0.7]
+
+
+def say(message):
+    """Print a line of progress at once, for the cluster's log."""
+    print(message, flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# Runs
+# --------------------------------------------------------------------------- #
+
+
+def grid(**values):
+    """Return every combination of the given setting values, as dicts."""
+    keys = list(values)
+    return [
+        dict(zip(keys, combo)) for combo in itertools.product(*values.values())
+    ]
+
+
+def vary(base, **values):
+    """Return base with one setting changed at a time, once per given value."""
+    return [
+        {**base, key: value}
+        for key, options in values.items()
+        for value in options
+    ]
+
+
+def unique(runs):
+    """Drop repeated settings, keeping the first of each."""
+    return list({run_name(settings): settings for settings in runs}.values())
+
+
+def run_name(settings):
+    """A folder name that spells out the settings, e.g.
+    nonrigid-True_block_size-64x64.
+    """
+
+    def fmt(value):
+        if isinstance(value, (list, tuple)):
+            return "x".join(fmt(v) for v in value)
+        if isinstance(value, dict):
+            return "-".join(f"{key}-{fmt(v)}" for key, v in value.items())
+        # Folder names can't hold "/", e.g. in cellpose's "max_proj / meanImg"
+        return (
+            str(value)
+            .replace(" / ", "-over-")
+            .replace("/", "-")
+            .replace(" ", "")
+        )
+
+    return (
+        "_".join(f"{key}-{fmt(value)}" for key, value in settings.items())
+        or "defaults"
+    )
+
+
+def motion_runs(bounds):
+    """The motion correction runs: suite2p's, then NoRMCorre's (CaImAn's)."""
+    base = {"nonrigid": True, "block_size": [128, 128], "smooth_sigma": 3.0}
+    normcorre = {"method": "normcorre", "nonrigid": True}
+    return unique(
+        [{"nonrigid": False}]
+        + grid(
+            nonrigid=[True],
+            block_size=[[128, 128], [64, 64]],
+            smooth_sigma=[1.15, 3.0],
+        )
+        + vary(
+            base,
+            max_nonrigid_shift=[10],
+            snr_thresh=[1.5],
+            do_optimize_motion_params=[True],
+            outlier_detrend_window=[10.0],
+            clip_negative=[True],
+        )
+        + [
+            {
+                **base,
+                "do_optimize_motion_params": True,
+                "use_ave_image_as_reference": True,
+            }
+        ]
+        # outlier_maxregshift only clips rigid shifts
+        + [{"nonrigid": False, "outlier_maxregshift": 0.02}]
+        + ([{**base, "bounds": bounds}] if bounds is not None else [])
+        + [{"method": "normcorre", "nonrigid": False}, normcorre]
+        + vary(
+            normcorre,
+            strides=[[48, 48]],
+            overlaps=[[16, 16]],
+            max_shifts=[[12, 12]],
+            max_nonrigid_shift=[10],
+            niter_rig=[2],
+        )
+    )
+
+
+def detection_runs(cellpose_img):
+    """The detection runs: suite2p's cellpose and sparsery."""
+    other_imgs = [
+        img
+        for img in ("max_proj / meanImg", "meanImg", "max_proj")
+        if img != cellpose_img
+    ]
+    cellpose = {
+        "algorithm": "cellpose",
+        "cellpose_img": cellpose_img,
+        "diameter": [16, 16],
+    }
+    sparsery = {"algorithm": "sparsery", "threshold_scaling": 1.0}
+    return unique(
+        grid(
+            algorithm=["cellpose"],
+            cellpose_img=[cellpose_img],
+            diameter=[[8, 8], [12, 12], [16, 16], [20, 20], [30, 30]],
+        )
+        + grid(algorithm=["sparsery"], threshold_scaling=[0.3, 0.5, 1.0, 2.0])
+        + vary(
+            cellpose,
+            tau=[0.3, 0.5, 1.5],
+            highpass_time=[50, 300],
+            denoise=[True],
+            soma_crop=[False],
+            cellprob_threshold=[-2.0, -4.0],
+            flow_threshold=[0.6, 0.8],
+            cellpose_img=other_imgs,
+            highpass_spatial=[3.0],
+        )
+        + vary(
+            sparsery,
+            tau=[0.3, 0.5, 1.5],
+            highpass_time=[50, 300],
+            max_overlap=[0.9],
+            allow_overlap=[True],
+            denoise=[True],
+            soma_crop=[False],
+            preclassify=[0.5],
+            spatial_scale=[1, 2],
+        )
+    )
+
+
+def trace_runs():
+    """The trace runs: the config's settings, then one change at a time."""
+    return unique(
+        [{}]
+        + vary(
+            {},
+            neuropil=[
+                {"inner_neuropil_radius": 1},
+                {"inner_neuropil_radius": 4},
+                {"min_neuropil_pixels": 200},
+                {"min_neuropil_pixels": 600},
+                {"circular": True},
+            ],
+            fluorescence=[
+                {"neuropil_weight": 0.5},
+                {"neuropil_weight": 0.9},
+                {"method": "regression"},
+            ],
+            df_over_f=[
+                {"method": "maximin"},
+                {"win_baseline": 10.0},
+                {"win_baseline": 30.0},
+                {"prctile_baseline": 10.0},
+            ],
+        )
+        # CaImAn's CNMF background in place of the neuropil ring
+        + [
+            {
+                "background": {"gnb": 1},
+                "fluorescence": {
+                    "method": "regression",
+                    "neuropil_weight": 1.0,
+                },
+            },
+            {
+                "background": {"gnb": 1},
+                "fluorescence": {
+                    "method": "regression",
+                    "neuropil_weight": 0.7,
+                },
+            },
+            {
+                "background": {"gnb": 2},
+                "fluorescence": {
+                    "method": "regression",
+                    "neuropil_weight": 1.0,
+                },
+            },
+        ]
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Scores and figures
+# --------------------------------------------------------------------------- #
+
+
+def sample_chunks(imaging, num_chunks=10, chunk_size=50):
+    """Yield chunks of frames, (frames, y, x), spread evenly over every
+    epoch of a single-plane imaging.
+    """
+    epochs = range(imaging.get_num_epochs())
+    per_epoch = max(1, num_chunks // len(epochs))
+    for epoch in epochs:
+        num_frames = imaging.get_num_frames(epoch_index=epoch)
+        starts = np.linspace(
+            0, max(0, num_frames - chunk_size), per_epoch
+        ).astype(int)
+        for start in np.unique(starts):
+            end = min(start + chunk_size, num_frames)
+            yield imaging.get_series(start, end, epoch_index=epoch)[
+                ..., 0
+            ].astype(np.float32)
+
+
+def mean_image(imaging):
+    """The mean of the sampled frames, on the full frame."""
+    total, count = 0.0, 0
+    for chunk in sample_chunks(imaging):
+        total = total + chunk.sum(axis=0)
+        count += len(chunk)
+    return total / count
+
+
+def frame_correlations(imaging, mean, crop):
+    """The correlation of each sampled frame with the mean image, in crop."""
+    reference = mean[crop].ravel()
+    reference = (reference - reference.mean()) / reference.std()
+    correlations = []
+    for chunk in sample_chunks(imaging):
+        frames = chunk[:, crop[0], crop[1]].reshape(len(chunk), -1)
+        frames = (frames - frames.mean(axis=1, keepdims=True)) / frames.std(
+            axis=1, keepdims=True
+        )
+        correlations.append(frames @ reference / reference.size)
+    return np.concatenate(correlations)
+
+
+def crispness(image):
+    """How sharp an image is: its mean gradient over its mean intensity."""
+    gy, gx = np.gradient(image)
+    return np.mean(np.hypot(gy, gx)) / np.mean(image)
+
+
+def cell_probability(rois):
+    """Each ROI's probability of being a cell, from suite2p's classifier.
+    1 for every ROI if no classifier ran.
+    """
+    keys = rois.get_property_keys()
+    if "iscell_probability" in keys:
+        return np.asarray(rois.get_property("iscell_probability"), float)
+    if "iscell" in keys:
+        return np.asarray(rois.get_property("iscell"), float)
+    return np.ones(rois.get_num_rois())
+
+
+def roi_pixels(rois):
+    """Each ROI's pixels, as (ypix, xpix) arrays."""
+    masks = sparse.COO(rois.get_roi_image_masks())
+    roi_index, ypix, xpix = masks.coords[:3]
+    return [
+        (ypix[roi_index == i], xpix[roi_index == i])
+        for i in range(rois.get_num_rois())
+    ]
+
+
+def roi_overlay(pixels, shape, alpha=0.5, seed=0):
+    """RGBA image with each ROI filled in a random colour."""
+    rng = np.random.default_rng(seed)
+    overlay = np.zeros((*shape, 4))
+    for ypix, xpix in pixels:
+        overlay[ypix, xpix, :3] = rng.random(3)
+        overlay[ypix, xpix, 3] = alpha
+    return overlay
+
+
+def column_correlations(a, b):
+    """The correlation of each column of a with the same column of b."""
+    a = (a - a.mean(axis=0)) / a.std(axis=0)
+    b = (b - b.mean(axis=0)) / b.std(axis=0)
+    return (a * b).mean(axis=0)
+
+
+def show_image(ax, image, title):
+    ax.imshow(
+        image,
+        cmap="gray",
+        vmin=np.percentile(image, 1),
+        vmax=np.percentile(image, 99),
+    )
+    ax.set_title(title, fontsize=9)
+    ax.axis("off")
+
+
+def save_figure(figure, path):
+    figure.savefig(path, dpi=90, bbox_inches="tight")
+    plt.close(figure)
+
+
+# --------------------------------------------------------------------------- #
+# The search
+# --------------------------------------------------------------------------- #
+
+
+class Search:
+    """One parameter search: its inputs, its session, and its runs."""
+
+    def __init__(self, inputs_path):
+        self.inputs_path = Path(inputs_path)
+        self.inputs = self._read_inputs()
+        self._prepare_config()
+        self._find_session()
+        self.run_root = (
+            Path(self.inputs["output_root"]) / self.subject / self.session
+        )
+        self.today = time.strftime("%Y-%m-%d")
+        self.search_name = f"{self.subject}_{self.session}_{self.today}"
+        self.search_folder = (
+            self.project_path
+            / "derivatives"
+            / "photon-mosaic-pipeline"
+            / "parameter_search"
+            / self.search_name
+        )
+        self.figures_folder = self.search_folder / "figures"
+        self.figures_folder.mkdir(parents=True, exist_ok=True)
+        self._imaging = None
+
+    # ---- Inputs, config and session
+
+    def _read_inputs(self):
+        given = yaml.safe_load(self.inputs_path.read_text()) or {}
+        unknown = sorted(set(given) - set(DEFAULT_INPUTS))
+        if unknown:
+            raise ValueError(
+                f"Unknown inputs in {self.inputs_path}: {unknown}"
+            )
+        inputs = {
+            **DEFAULT_INPUTS,
+            **{
+                key: value for key, value in given.items() if value is not None
+            },
+        }
+        for required in ("project_path", "output_root"):
+            if inputs[required] is None:
+                raise ValueError(f"Set {required} in {self.inputs_path}")
+        return inputs
+
+    def _prepare_config(self):
+        inputs = self.inputs
+        self.config_path = Path(inputs["config_path"])
+        self.config = yaml.safe_load(self.config_path.read_text())
+        self.mc_config = self.config["motion_correction"]
+        self.seg_config = self.config["segmentation"]
+        if inputs["reader"] is not None:
+            self.mc_config["reader"] = inputs["reader"]
+        reader_kwargs = dict(self.mc_config.get("reader_kwargs") or {})
+        if self.mc_config["reader"] != "read_tiff_imaging":
+            # Only a plain TIFF needs its rate given
+            reader_kwargs.pop("sampling_frequency", None)
+        elif inputs["sampling_frequency"] is not None:
+            reader_kwargs["sampling_frequency"] = inputs["sampling_frequency"]
+        if inputs["channel_name"] is not None:
+            reader_kwargs["channel_name"] = inputs["channel_name"]
+        self.mc_config["reader_kwargs"] = reader_kwargs
+        if inputs["motion_channel_name"] is not None:
+            self.mc_config["motion_channel_name"] = inputs[
+                "motion_channel_name"
+            ]
+        # Detection takes the frame rate from the movie, and rejects an fs
+        # setting
+        self.seg_config["settings"].pop("fs", None)
+        if inputs["device"] is not None:
+            self.mc_config["settings"]["device"] = inputs["device"]
+            self.seg_config["settings"]["device"] = inputs["device"]
+
+    def _find_session(self):
+        """Find the session's TIFFs as photon-mosaic-pipeline finds them. The
+        pipeline also checks the project's folder names, and refuses to run if
+        NeuroBlueprint rejects them: the search warns and carries on.
+        """
+        self.project_path = Path(self.inputs["project_path"]).resolve()
+        discovery = self.config["dataset_discovery"]
+        self.project_problem = None
+        try:
+            tiffs = find_raw_data_paths(self.project_path, **discovery)
+        except Exception as error:
+            self.project_problem = str(error).splitlines()[0]
+            say(
+                "WARNING: photon-mosaic-pipeline would refuse this project: "
+                f"{self.project_problem}"
+            )
+            say(
+                "The search carries on; rename the folders before running "
+                "the pipeline on it."
+            )
+            tiffs = sorted(
+                {
+                    tiff
+                    for pattern in discovery.get("tiff_patterns", ["*.tif"])
+                    for tiff in self.project_path.rglob(
+                        f"rawdata/sub-*/ses-*/funcimg/{pattern}"
+                    )
+                }
+            )
+        recordings = sorted(
+            {(p.parents[2].name, p.parents[1].name) for p in tiffs}
+        )
+        matching = [
+            r for r in recordings if self.inputs["session"] in (None, r[1])
+        ]
+        if len(matching) != 1:
+            raise ValueError(
+                f"Set session to one of: {[ses for _, ses in recordings]}"
+            )
+        self.subject, self.session = matching[0]
+        self.tiff_paths = [
+            str(p)
+            for p in tiffs
+            if (p.parents[2].name, p.parents[1].name) == matching[0]
+        ]
+        self.num_frames = self.inputs["num_frames"]
+
+    @property
+    def imaging(self):
+        """The session, on the channel that is processed, opened once."""
+        if self._imaging is None:
+            self._imaging = read_session(
+                self.tiff_paths,
+                self.mc_config["reader"],
+                self.mc_config.get("reader_kwargs"),
+                self.num_frames,
+            )
+        return self._imaging
+
+    # ---- Runs, reused when they're done
+
+    @staticmethod
+    def done_file(folder):
+        """The JSON next to a run's folder that marks the run as finished."""
+        return folder.parent / f"{folder.name}.json"
+
+    def run_once(self, folder, run, settings):
+        """Call run() unless a previous call on folder finished from the same
+        TIFFs and frames, and return the seconds it took.
+        """
+        marker = self.done_file(folder)
+        tiffs = [str(Path(path).resolve()) for path in self.tiff_paths]
+        if marker.exists():
+            done = json.loads(marker.read_text())
+            if (
+                done.get("tiffs") == tiffs
+                and done.get("num_frames") == self.num_frames
+            ):
+                say("  done before, reused")
+                return done["seconds"]
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        start = time.time()
+        run()
+        seconds = time.time() - start
+        marker.write_text(
+            json.dumps(
+                {
+                    "settings": settings,
+                    "tiffs": tiffs,
+                    "num_frames": self.num_frames,
+                    "seconds": seconds,
+                }
+            )
+        )
+        say(f"  {seconds / 60:.1f} min")
+        return seconds
+
+    def chosen(self, stage, names, automatic):
+        """The chosen run of a stage: the inputs', or else the automatic
+        pick.
+        """
+        name = self.inputs[f"chosen_{stage}"]
+        if name is not None and name not in names:
+            raise ValueError(
+                f"chosen_{stage} isn't a run of this search: {name}"
+            )
+        return name or automatic
+
+    # ---- Stage 1: motion correction
+
+    def mc_method_and_settings(self, settings):
+        """The method a run uses and the settings it passes on. A run of the
+        config's method starts from the config's settings; a run of another
+        method starts from that method's defaults.
+        """
+        method = settings.get("method", self.mc_config["method"])
+        own = {
+            key: value for key, value in settings.items() if key != "method"
+        }
+        base = (
+            self.mc_config["settings"]
+            if method == self.mc_config["method"]
+            else {}
+        )
+        return method, {**base, **own}
+
+    def motion_correction(self):
+        say("== Stage 1: motion correction")
+        runs = {}
+        for settings in motion_runs(self.inputs["bounds"]):
+            name = run_name(settings)
+            folder = self.run_root / "motion_correction" / name
+            method, method_settings = self.mc_method_and_settings(settings)
+            say(f"Motion correction: {name}")
+
+            def run():
+                _, motion = estimate_motion(
+                    self.tiff_paths,
+                    reader=self.mc_config["reader"],
+                    reader_kwargs=self.mc_config.get("reader_kwargs"),
+                    method=method,
+                    settings=method_settings,
+                    motion_channel_name=self.mc_config.get(
+                        "motion_channel_name"
+                    ),
+                    num_frames=self.num_frames,
+                )
+                folder.mkdir(parents=True, exist_ok=True)
+                with open(folder / "motion.pkl", "wb") as file:
+                    pickle.dump(motion.to_dict(), file)
+
+            seconds = self.run_once(folder, run, settings)
+            with open(folder / "motion.pkl", "rb") as file:
+                motion = Motion.from_dict(
+                    pickle.load(file), imaging=self.imaging
+                )
+            runs[name] = {
+                "folder": folder,
+                "settings": settings,
+                "method": method,
+                "seconds": seconds,
+                # Registered as frames are read, so no movie is written
+                "registered": register_motion(
+                    imaging=self.imaging, motion=motion, method=method
+                ),
+                "motion": motion,
+            }
+
+        say("Scoring the registered movies")
+        for run in runs.values():
+            run["mean"] = mean_image(run["registered"])
+            shape = run["mean"].shape
+            run["yrange"] = _common_range(run["motion"].yranges) or [
+                0,
+                shape[0],
+            ]
+            run["xrange"] = _common_range(run["motion"].xranges) or [
+                0,
+                shape[1],
+            ]
+        # The region in view in every run
+        y0, y1 = (
+            max(r["yrange"][0] for r in runs.values()),
+            min(r["yrange"][1] for r in runs.values()),
+        )
+        x0, x1 = (
+            max(r["xrange"][0] for r in runs.values()),
+            min(r["xrange"][1] for r in runs.values()),
+        )
+        crop = (slice(y0, y1), slice(x0, x1))
+        rows = []
+        for name, run in runs.items():
+            run["correlations"] = frame_correlations(
+                run["registered"], run["mean"], crop
+            )
+            rows.append(
+                {
+                    "run": name,
+                    "frame_correlation": run["correlations"].mean(),
+                    "worst_frame_correlation": np.percentile(
+                        run["correlations"], 1
+                    ),
+                    "crispness": crispness(run["mean"][crop]),
+                    "minutes": run["seconds"] / 60,
+                }
+            )
+        self.mc_runs = runs
+        self.mc_table = (
+            pd.DataFrame(rows)
+            .set_index("run")
+            .sort_values("frame_correlation", ascending=False)
+        )
+        self.best_mc = self.chosen("mc", runs, self.mc_table.index[0])
+        say(f"Chosen: {self.best_mc}")
+
+        # Mean images, full frame and a zoom on the centre, where blur from
+        # motion is easiest to see
+        n = len(runs)
+        figure, axes = plt.subplots(2, n, figsize=(4 * n, 8), squeeze=False)
+        cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
+        half = min(y1 - y0, x1 - x0) // 6
+        for i, name in enumerate(self.mc_table.index):
+            mean = runs[name]["mean"]
+            show_image(axes[0, i], mean, name)
+            show_image(
+                axes[1, i],
+                mean[cy - half : cy + half, cx - half : cx + half],
+                "centre zoom",
+            )
+        figure.tight_layout()
+        save_figure(figure, self.figures_folder / "mean_images.png")
+
+        # Correlation of each sampled frame: dips mark frames that stayed
+        # misaligned
+        figure, ax = plt.subplots(figsize=(12, 3))
+        for name in self.mc_table.index:
+            ax.plot(runs[name]["correlations"], label=name, lw=0.8)
+        ax.set_xlabel("sampled frame")
+        ax.set_ylabel("correlation with mean")
+        ax.legend(fontsize=6, loc="lower left")
+        save_figure(figure, self.figures_folder / "frame_correlation.png")
+
+        self._save_chosen_movie()
+
+    def _save_chosen_movie(self):
+        """Write the chosen run's registered movie, which detection reads, and
+        delete the other runs' movies, which can be written again from their
+        saved motion.
+        """
+        best = self.mc_runs[self.best_mc]
+        self.best_movie = best["folder"] / "movie"
+        say(f"Writing the registered movie of {self.best_mc}")
+        self.run_once(
+            self.best_movie,
+            lambda: best["registered"].save(
+                format="binary", folder=self.best_movie, overwrite=True
+            ),
+            best["settings"],
+        )
+        for movie in (self.run_root / "motion_correction").glob("*/movie"):
+            if movie != self.best_movie:
+                shutil.rmtree(movie)
+                self.done_file(movie).unlink(missing_ok=True)
+
+    # ---- Stage 2: cell detection
+
+    def detection(self):
+        say("== Stage 2: cell detection")
+        try:
+            import cellpose  # noqa: F401
+        except ImportError:
+            say(
+                "WARNING: cellpose isn't installed: the cellpose runs will "
+                "run sparsery instead"
+            )
+
+        threshold = self.inputs["classifier_threshold"]
+        folders, settings_of, rows, results = {}, {}, [], {}
+        for settings in detection_runs(self.inputs["cellpose_img"]):
+            name = run_name(settings)
+            folder = self.run_root / "segmentation" / self.best_mc / name
+            say(f"Detection: {name}")
+            seconds = self.run_once(
+                folder,
+                lambda: detect_rois(
+                    self.best_movie,
+                    folder,
+                    method=self.seg_config["method"],
+                    settings={**self.seg_config["settings"], **settings},
+                ),
+                settings,
+            )
+            rois = load(folder / "rois")
+            pixels, probability = roi_pixels(rois), cell_probability(rois)
+            is_cell = probability >= threshold
+            sizes = np.array([len(ypix) for ypix, _ in pixels])
+            folders[name], settings_of[name], results[name] = (
+                folder,
+                settings,
+                (pixels, is_cell),
+            )
+            rows.append(
+                {
+                    "run": name,
+                    "rois": len(pixels),
+                    "cells": int(is_cell.sum()),
+                    **{
+                        f"cells_p{t}": int((probability >= t).sum())
+                        for t in OTHER_THRESHOLDS
+                    },
+                    "median_pixels": float(np.median(sizes[is_cell]))
+                    if is_cell.any()
+                    else np.nan,
+                    "minutes": seconds / 60,
+                }
+            )
+        self.seg_folders, self.seg_run_settings = folders, settings_of
+        self.seg_table = pd.DataFrame(rows).set_index("run")
+        self.best_seg = self.chosen(
+            "seg", folders, self.seg_table["cells"].idxmax()
+        )
+        say(f"Chosen: {self.best_seg}")
+
+        mean = self.mc_runs[self.best_mc]["mean"]
+        n_cols = min(3, len(results))
+        n_rows = math.ceil(len(results) / n_cols)
+        figure, axes = plt.subplots(
+            n_rows, n_cols, figsize=(6 * n_cols, 6 * n_rows), squeeze=False
+        )
+        for ax, (name, (pixels, is_cell)) in zip(axes.flat, results.items()):
+            show_image(
+                ax, mean, f"{name}\n{is_cell.sum()} cells / {len(pixels)} ROIs"
+            )
+            ax.imshow(
+                roi_overlay(
+                    [p for p, keep in zip(pixels, is_cell) if keep], mean.shape
+                )
+            )
+        for ax in axes.flat:
+            ax.axis("off")
+        figure.tight_layout()
+        save_figure(figure, self.figures_folder / "rois.png")
+
+    # ---- Stage 3: neuropil, fluorescence and dF/F
+
+    def step_params(self, settings, step):
+        """The config's parameters of a step, with the run's changes on top."""
+        return {
+            **(self.config.get(CONFIG_KEYS[step]) or {}),
+            **settings.get(step, {}),
+        }
+
+    def _run_traces(self, folder, settings):
+        best_seg_folder = self.seg_folders[self.best_seg]
+        if "background" in settings:
+            # The pipeline's neuropil rule only makes the ring, so a CNMF
+            # background is fitted here
+            analyzer = create_roi_analyzer(
+                load(best_seg_folder / "rois"),
+                load(self.best_movie),
+                format="binary_folder",
+                folder=folder,
+                overwrite=True,
+            )
+            analyzer.compute("background", **settings["background"])
+        else:
+            create_analyzer_with_neuropil(
+                self.best_movie,
+                best_seg_folder,
+                folder,
+                self.step_params(settings, "neuropil"),
+            )
+        compute_extension(
+            folder, "fluorescence", self.step_params(settings, "fluorescence")
+        )
+        compute_extension(
+            folder, "df_over_f", self.step_params(settings, "df_over_f")
+        )
+
+    def traces(self):
+        say("== Stage 3: neuropil, fluorescence and dF/F")
+        self.trace_table, self.best_traces, self.trace_run_settings = (
+            None,
+            None,
+            {},
+        )
+        if load(self.seg_folders[self.best_seg] / "rois").get_num_rois() == 0:
+            say(
+                f"WARNING: {self.best_seg} found no ROIs, so there are no "
+                "traces to extract. Set chosen_seg to a run that found cells "
+                "and run the search again."
+            )
+            return
+        threshold = self.inputs["classifier_threshold"]
+        folders, settings_of, rows, results = {}, {}, [], {}
+        for settings in trace_runs():
+            name = run_name(settings)
+            folder = (
+                self.run_root / "traces" / self.best_mc / self.best_seg / name
+            )
+            say(f"Traces: {name}")
+            seconds = self.run_once(
+                folder, lambda: self._run_traces(folder, settings), settings
+            )
+            analyzer = load(folder)
+            fluorescence = analyzer.get_extension("fluorescence")
+            df_over_f = analyzer.get_extension("df_over_f")
+            is_cell = cell_probability(analyzer.rois) >= threshold
+            F = fluorescence.get_data()[:, is_cell]
+            neuropil = fluorescence.get_data(key="background")
+            dff = df_over_f.get_data()[:, is_cell]
+            f0 = df_over_f.data["f0"][:, is_cell]
+            fs = analyzer.sampling_frequency
+            pairwise = (
+                np.corrcoef(dff.T)
+                if dff.shape[1] > 1
+                else np.full((1, 1), np.nan)
+            )
+            folders[name], settings_of[name], results[name] = (
+                folder,
+                settings,
+                {"dff": dff, "fs": fs},
+            )
+            rows.append(
+                {
+                    "run": name,
+                    "skew": np.nanmedian(skew(dff, axis=0)),
+                    "noise_level": np.nanmedian(
+                        np.median(np.abs(np.diff(dff, axis=0)), axis=0)
+                        / np.sqrt(fs)
+                        * 100
+                    ),
+                    "neuropil_correlation": (
+                        np.nanmedian(
+                            column_correlations(F, neuropil[:, is_cell])
+                        )
+                        if neuropil.shape[1]
+                        else np.nan
+                    ),
+                    "pairwise_correlation": np.nanmean(
+                        pairwise[np.triu_indices_from(pairwise, k=1)]
+                    ),
+                    "bad_baseline": float((f0.min(axis=0) <= 0).mean())
+                    if f0.shape[1]
+                    else np.nan,
+                    "minutes": seconds / 60,
+                }
+            )
+        self.trace_folders, self.trace_run_settings, self.trace_results = (
+            folders,
+            settings_of,
+            results,
+        )
+        self.trace_table = pd.DataFrame(rows).set_index("run")
+        self.best_traces = self.chosen("traces", folders, run_name({}))
+        say(f"Chosen: {self.best_traces}")
+
+        # A few cells with clear transients in the config's run, the same
+        # ones in every run
+        reference = results[run_name({})]["dff"]
+        examples = np.argsort(skew(reference, axis=0))[::-1][:4]
+        spacing = (
+            np.nanpercentile(reference[:, examples], 99)
+            if len(examples)
+            else 1
+        )
+        figure, axes = plt.subplots(
+            len(results),
+            1,
+            figsize=(12, 1.6 * len(results)),
+            sharex=True,
+            squeeze=False,
+        )
+        for ax, (name, result) in zip(axes[:, 0], results.items()):
+            time_s = np.arange(len(result["dff"])) / result["fs"]
+            for k, roi in enumerate(examples):
+                ax.plot(time_s, result["dff"][:, roi] + k * spacing, lw=0.7)
+            ax.set_title(name, fontsize=8, loc="left")
+            ax.set_yticks([])
+        axes[-1, 0].set_xlabel("time (s)")
+        figure.tight_layout()
+        save_figure(figure, self.figures_folder / "example_traces.png")
+
+    # ---- Results
+
+    def chosen_config(self):
+        """The config sections of the chosen runs, on top of the config."""
+        method, mc_settings = self.mc_method_and_settings(
+            self.mc_runs[self.best_mc]["settings"]
+        )
+        config = {
+            "motion_correction": {
+                **self.mc_config,
+                "method": method,
+                "settings": mc_settings,
+            },
+            "segmentation": {
+                **self.seg_config,
+                "settings": {
+                    **self.seg_config["settings"],
+                    **self.seg_run_settings[self.best_seg],
+                },
+            },
+        }
+        trace_settings = self.trace_run_settings.get(self.best_traces, {})
+        for step, key in CONFIG_KEYS.items():
+            config[key] = self.step_params(trace_settings, step)
+        # Through JSON so tuples are written as plain YAML lists
+        return json.loads(json.dumps(config, default=float))
+
+    def save_results(self):
+        folder = self.search_folder
+        chosen = self.chosen_config()
+        original = yaml.safe_load(self.config_path.read_text())
+        pipeline_config = {
+            **original,
+            **chosen,
+            "project_path": str(self.project_path),
+        }
+        config_path = folder / "config.yaml"
+        config_path.write_text(
+            "# photon-mosaic-pipeline config chosen by "
+            f"parameter_search/search.py on {self.today}.\n"
+            "# README.md, next to this file, says how each setting was "
+            "chosen.\n" + yaml.safe_dump(pipeline_config, sort_keys=False)
+        )
+        shutil.copyfile(self.inputs_path, folder / "inputs.yaml")
+        self.mc_table.to_csv(folder / "motion_correction.csv")
+        self.seg_table.to_csv(folder / "detection.csv")
+        if self.trace_table is not None:
+            self.trace_table.to_csv(folder / "traces.csv")
+
+        changes = []
+        for section, settings in chosen.items():
+            changes += changed_settings(
+                original.get(section) or {}, settings, f"{section}."
+            )
+        (folder / "README.md").write_text(self.report(config_path, changes))
+        say(f"Saved in {folder}")
+        say(
+            "To run the pipeline with these settings:\n"
+            f"  photon-mosaic-pipeline --config {config_path}"
+        )
+
+    def report(self, config_path, changes):
+        num_frames, fs = (
+            self.imaging.get_total_frames(),
+            self.imaging.sampling_frequency,
+        )
+        duration = num_frames / fs
+        trace_settings = self.trace_run_settings.get(self.best_traces, {})
+        win_baseline = self.step_params(trace_settings, "df_over_f").get(
+            "win_baseline", 60.0
+        )
+
+        caveats = [
+            f"The search ran on {num_frames} frames ({duration:.0f} s) of "
+            "one recording. Confirm the chosen settings on a longer "
+            "recording, and on another session, before using them for "
+            "every session.",
+            "No score here is ground truth. Each table is a set of "
+            "proxies, so the figures matter as much "
+            "as the numbers.",
+        ]
+        if self.project_problem:
+            caveats.append(
+                "photon-mosaic-pipeline would refuse to run on this project "
+                "as it is, because NeuroBlueprint rejects its folder names: "
+                f"{self.project_problem}. Rename them first."
+            )
+        if win_baseline > duration:
+            caveats.append(
+                f"The ΔF/F baseline window ({win_baseline:g} s) is longer "
+                "than the test recording, so each ROI's baseline is a "
+                "single value and the ΔF/F settings are only roughly tested."
+            )
+        if self.trace_table is None:
+            caveats.append(
+                f"The chosen detection run, {self.best_seg}, found no ROIs, "
+                "so step 3 didn't run and config.yaml keeps the config's "
+                "trace settings. Set chosen_seg to a run that found cells "
+                "and run the search again."
+            )
+        if "background" in trace_settings:
+            caveats.append(
+                "The chosen traces use CaImAn's CNMF background, which the "
+                "pipeline can't run yet. Until it can, the pipeline uses the "
+                "neuropil ring in config.yaml's neuropil section instead."
+            )
+        if changes:
+            changes_text = (
+                f"Changes from `{self.config_path}`:\n\n"
+                + markdown_table(
+                    ["setting", "was", "now"],
+                    [
+                        [f"`{name}`", f"`{a}`", f"`{b}`"]
+                        for name, a, b in changes
+                    ],
+                )
+            )
+        else:
+            changes_text = (
+                f"No changes: `{self.config_path}` already had the chosen "
+                "settings."
+            )
+        tiffs = "\n".join(f"- `{path}`" for path in self.tiff_paths)
+        first_word = "the first " if self.num_frames else ""
+        versions = (
+            version("photon-mosaic"),
+            version("photon-mosaic-pipeline"),
+        )
+        threshold = self.inputs["classifier_threshold"]
+
+        return f"""# Parameter search: {self.search_name}
+
+Run on {self.today} with photon-mosaic {versions[0]} and
+photon-mosaic-pipeline {versions[1]}, on {first_word}{num_frames} frames of
+{len(self.tiff_paths)} TIFF(s), read in place, at {fs:.3f} Hz
+({duration:.0f} s):
+
+{tiffs}
+
+The inputs of this search are in `inputs.yaml`.
+
+## Use these settings
+
+`config.yaml`, in this folder, is the pipeline's config with the chosen
+settings. To process the project with it:
+
+```
+photon-mosaic-pipeline --config {config_path}
+```
+
+{changes_text}
+
+## How the search works
+
+Three steps of the pipeline are tuned in order, each on the chosen result of
+the one before: motion correction, cell detection, then neuropil correction,
+fluorescence and ΔF/F. Within a step, each run changes one setting from a
+baseline, so each run shows the effect of one change. Every run uses the
+pipeline's own code, so the chosen settings behave the same in the pipeline.
+There's no ground truth for this recording, so each step is judged on several
+scores and on the figures. To choose other runs, set `chosen_mc`, `chosen_seg`
+and `chosen_traces` in the inputs and run the search again: finished runs are
+reused.
+
+## 1. Motion correction
+
+Chosen: `{self.best_mc}`.
+
+- **frame_correlation**: the mean correlation of each frame with the mean
+  image, on the area every run kept in view. Higher means the frames line up
+  better.
+- **worst_frame_correlation**: the 1st percentile of the same, for frames that
+  stayed misaligned.
+- **crispness**: how sharp the mean image is. Non-rigid registration slightly
+  smooths each frame, which lowers it, so only compare it between runs of the
+  same kind.
+
+{results_table(self.mc_table, self.best_mc)}
+
+![Mean images: full frame and a zoom on the centre](figures/mean_images.png)
+
+![Each frame's correlation with the mean](figures/frame_correlation.png)
+
+## 2. Cell detection
+
+Chosen: `{self.best_seg}`, on the movie chosen in step 1.
+
+An ROI counts as a cell when suite2p's classifier gives it a probability of
+at least {threshold}. The `cells_p` columns give the count at other
+thresholds. More cells isn't always better, so check the overlays.
+
+{results_table(self.seg_table, self.best_seg)}
+
+![ROIs counted as cells, on the mean image](figures/rois.png)
+
+{self.traces_section()}
+## Caveats
+
+{chr(10).join(f"- {caveat}" for caveat in caveats)}
+
+## Files
+
+- `config.yaml`: the pipeline's config with the chosen settings.
+- `inputs.yaml`: the inputs of this search.
+- `motion_correction.csv`, `detection.csv`, `traces.csv`: the tables above,
+  unrounded.
+- `figures/`: the figures above.
+- The runs themselves are in `{self.run_root.resolve()}`: each motion
+  correction run's motion, the chosen run's registered movie, and the ROIs and
+  traces.
+"""
+
+    def traces_section(self):
+        """The report's section on step 3, or a note that it didn't run."""
+        if self.trace_table is None:
+            return (
+                "## 3. Traces\n\nNot run: the chosen detection run found no "
+                "ROIs (see the caveats).\n"
+            )
+        return f"""## 3. Traces
+
+Chosen: `{self.best_traces}`, on the ROIs chosen in step 2. The scores are
+computed on the ROIs counted as cells.
+
+- **skew**: the median skewness of the ΔF/F traces. Clearer calcium transients
+  give a higher skew.
+- **noise_level**: the median frame-to-frame change of ΔF/F, in CASCADE's
+  standardised units. Lower is cleaner.
+- **neuropil_correlation**: the median correlation of each corrected trace
+  with its neuropil estimate. Well above 0 means neuropil is left in the
+  trace; below 0 means too much was subtracted.
+- **pairwise_correlation**: the mean correlation between different cells'
+  ΔF/F. Leftover neuropil, shared between cells, raises it.
+- **bad_baseline**: the fraction of cells whose baseline drops to 0 or below,
+  where ΔF/F is meaningless.
+
+These scores pull against each other: removing more neuropil lowers both
+correlations but breaks more baselines.
+
+{results_table(self.trace_table, self.best_traces)}
+
+![The same example cells in every run](figures/example_traces.png)
+"""
+
+    def run(self):
+        frames = (
+            f"first {self.num_frames} frames"
+            if self.num_frames
+            else "every frame"
+        )
+        tiffs = f"{len(self.tiff_paths)} TIFF(s)"
+        say(f"{self.subject} / {self.session}: {tiffs}, {frames}")
+        reader = self.mc_config["reader"]
+        say(f"Reader: {reader} {self.mc_config['reader_kwargs']}")
+        motion_channel = self.mc_config.get("motion_channel_name")
+        say(f"Motion estimated on: {motion_channel or 'the same channel'}")
+        self.motion_correction()
+        self.detection()
+        self.traces()
+        self.save_results()
+
+
+# --------------------------------------------------------------------------- #
+# Report helpers
+# --------------------------------------------------------------------------- #
+
+
+def changed_settings(old, new, prefix=""):
+    """Each setting that differs between two config sections, as
+    (name, old, new).
+    """
+    rows = []
+    for key in [*new, *(k for k in old if k not in new)]:
+        before, after = old.get(key, "(not set)"), new.get(key, "(removed)")
+        if isinstance(before, dict) and isinstance(after, dict):
+            rows += changed_settings(before, after, f"{prefix}{key}.")
+        elif before != after:
+            rows.append((f"{prefix}{key}", before, after))
+    return rows
+
+
+def markdown_table(header, rows):
+    out = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
+    out += [
+        "| " + " | ".join(str(cell) for cell in row) + " |" for row in rows
+    ]
+    return "\n".join(out)
+
+
+def results_table(table, chosen):
+    """A results table as Markdown, numbers rounded, with the chosen run
+    marked.
+    """
+
+    def cell(value):
+        return f"{value:.3g}" if isinstance(value, float) else value
+
+    rows = [
+        ["✓" if run == chosen else "", f"`{run}`", *(cell(v) for v in row)]
+        for run, row in zip(table.index, table.itertuples(index=False))
+    ]
+    return markdown_table(["chosen", "run", *table.columns], rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "inputs",
+        help="The YAML file of the search's inputs, e.g. "
+        "parameter_search/inputs.yaml",
+    )
+    Search(parser.parse_args().inputs).run()
+
+
+if __name__ == "__main__":
+    main()

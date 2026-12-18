@@ -73,6 +73,10 @@ motion_correction:
   # only the noop preprocessing step keeps.
   reader_kwargs:
     sampling_frequency: 10.0  # Sampling rate per plane (Hz)
+    # channel_name: "Channel 1"  # The channel to process, for a ScanImage recording with several
+  # The channel to estimate the motion on, e.g. a structural channel, when it
+  # isn't channel_name. The motion is then applied to channel_name.
+  # motion_channel_name: "Channel 3"
 
   method: suite2p  # Motion correction backend
   # Settings of the backend; the ones left out keep their default

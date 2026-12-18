@@ -1,0 +1,45 @@
+# Inputs of the parameter search. From the root of the photon-mosaic-pipeline
+# repository:
+#
+#   python parameter_search/search.py parameter_search/inputs.yaml
+#   sbatch parameter_search/search.sbatch parameter_search/inputs.yaml   (on the cluster)
+#
+# An input left out keeps its default (see DEFAULT_INPUTS in search.py).
+# Paths must be absolute.
+
+# The NeuroBlueprint project of the recording (the folder that holds rawdata/)
+# and the session to search on, as its ses- folder name. The report, the
+# tables, the figures and the chosen config are saved in the project's
+# derivatives/photon-mosaic-pipeline/parameter_search/ folder.
+project_path: /path/on/the/cluster/to/SaReSuKuMaRa_20260911_holography/cohort1
+session: ses-seq4-012_date-20261129T155224
+
+# Only the first frames of the session are used, read in place from its TIFFs
+num_frames: 10000
+
+# Where the runs are saved. Motion correction keeps only each run's motion and
+# the chosen run's registered movie (about 0.5 GB per 1000 frames), and the
+# traces grow with frames x cells: about 10 GB in all here.
+output_root: /path/to/scratch/parameter_search
+
+# ScanImage TIFFs: the frame rate is read from the file
+reader: read_scan_image_imaging
+# The channel to process, and the channel to estimate the motion on
+channel_name: Channel 1
+motion_channel_name: Channel 3
+
+# Run suite2p registration and detection on the GPU
+device: cuda
+
+# The image cellpose segments. "meanImg" for this recording: brief, bright
+# outliers from the stim light fill the max projection of suite2p's default
+# ("max_proj / meanImg"), and cellpose then finds no cells.
+cellpose_img: meanImg
+
+# The chosen run of each stage, by its name in the report's tables. Left empty,
+# each is picked automatically: the best frame correlation, the most cells,
+# and the config's trace settings. After a first run, read the report, set
+# these, and run again: finished runs are reused.
+chosen_mc:
+chosen_seg:
+chosen_traces:
