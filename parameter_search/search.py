@@ -37,8 +37,11 @@ import argparse
 import itertools
 import json
 import math
+import os
 import pickle
 import shutil
+import subprocess
+import textwrap
 import time
 import warnings
 from importlib.metadata import version
@@ -51,10 +54,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+import scipy.sparse  # noqa: E402
 import sparse  # noqa: E402
 import yaml  # noqa: E402
 from photon_mosaic import create_roi_analyzer, load  # noqa: E402
 from photon_mosaic.core import Motion  # noqa: E402
+from photon_mosaic.core.numpyimaging import NumpyRois  # noqa: E402
 from photon_mosaic.preprocessing import (  # noqa: E402
     compute_motion,
     register_motion,
@@ -117,11 +122,27 @@ DEFAULT_INPUTS = {
     # The image cellpose segments: "max_proj / meanImg", "meanImg" or
     # "max_proj"
     "cellpose_img": "max_proj / meanImg",
+    # Only run some of the runs: run names per stage, e.g.
+    # {"motion": [...], "detection": [...], "traces": [...]}. None: all
+    "runs": None,
+    # CaImAn's CNMF as more detection runs, with photon-mosaic's
+    # examples/run_caiman.py: the Python of a CaImAn environment and the path
+    # of the script. None: no CaImAn runs
+    "caiman_python": None,
+    "caiman_script": None,
+    # Run CaImAn on only the first frames of the movie. None: every frame
+    "caiman_max_frames": None,
     # A region to estimate the motion from, [[y0, y1], [x0, x1]], for one
     # more run
     "bounds": None,
     # The classifier probability above which an ROI counts as a cell
     "classifier_threshold": 0.5,
+    # The best detection run is the one whose cells other runs also find. Two
+    # ROIs are the same cell when they overlap by at least consensus_iou
+    # (intersection over union), and a cell is agreed when at least
+    # consensus_support of the other runs find it
+    "consensus_iou": 0.5,
+    "consensus_support": 0.5,
     # The chosen run of each stage, by its name in the report's tables. None:
     # the best frame correlation, the most cells, and the config's trace
     # settings
@@ -283,6 +304,47 @@ def detection_runs(cellpose_img):
     )
 
 
+def caiman_runs():
+    """CaImAn's CNMF, with photon-mosaic's run_caiman.py and its corr_pnr
+    initialisation: a base run, then one setting at a time.
+
+    gSig is a cell's expected half-width in pixels; min_corr and min_pnr are
+    how correlated with its neighbours, and how far above its noise, a pixel
+    must be to seed a cell; max_components caps the number of cells.
+    """
+    base = {
+        "algorithm": "caiman",
+        "gSig": 5,
+        "min_corr": 0.8,
+        "min_pnr": 4.5,
+        "max_components": 300,
+    }
+    return unique(
+        [base]
+        + vary(base, gSig=[3, 7, 9], min_corr=[0.7, 0.9], min_pnr=[3.0, 6.0])
+    )
+
+
+def caiman_rois(result, shape, sampling_frequency):
+    """Photon-mosaic ROIs from run_caiman.py's result. Every component counts
+    as a cell: run_caiman.py doesn't evaluate them.
+
+    CaImAn's footprints have long, faint tails: each keeps the pixels above
+    a fifth of its peak, as CaImAn's own contours do.
+    """
+    data = np.load(result)
+    A = np.asarray(data["A"])
+    masks = np.zeros((A.shape[1], *shape), np.float32)
+    for k in range(A.shape[1]):
+        weights = A[:, k].reshape(shape, order="F").astype(np.float32)
+        weights[weights < 0.2 * weights.max()] = 0
+        masks[k] = weights
+    rois = NumpyRois(sparse.COO.from_numpy(masks), sampling_frequency)
+    rois.set_property("iscell", np.ones(A.shape[1], bool))
+    rois.set_property("iscell_probability", np.ones(A.shape[1]))
+    return rois
+
+
 def trace_runs():
     """The trace runs: the config's settings, then one change at a time."""
     return unique(
@@ -419,6 +481,102 @@ def roi_overlay(pixels, shape, alpha=0.5, seed=0):
     return overlay
 
 
+def roi_matrix(pixels, shape):
+    """ROIs as a sparse (ROIs, pixels) matrix of ones."""
+    rows = [np.full(len(ypix), i) for i, (ypix, _) in enumerate(pixels)]
+    cols = [ypix * shape[1] + xpix for ypix, xpix in pixels]
+    rows = np.concatenate(rows) if rows else np.zeros(0, int)
+    cols = np.concatenate(cols) if cols else np.zeros(0, int)
+    return scipy.sparse.csr_matrix(
+        (np.ones(len(rows), np.float32), (rows, cols)),
+        shape=(len(pixels), shape[0] * shape[1]),
+    )
+
+
+def best_overlaps(a, b):
+    """For each ROI of a, its highest intersection over union with an ROI
+    of b. a and b are roi_matrix outputs.
+    """
+    best = np.zeros(a.shape[0])
+    if a.shape[0] == 0 or b.shape[0] == 0:
+        return best
+    intersection = (a @ b.T).tocoo()
+    size_a, size_b = np.asarray(a.sum(1)).ravel(), np.asarray(b.sum(1)).ravel()
+    union = size_a[intersection.row] + size_b[intersection.col]
+    iou = intersection.data / (union - intersection.data)
+    np.maximum.at(best, intersection.row, iou)
+    return best
+
+
+def consensus(cells, shape, iou, support, iterations=20):
+    """Score each detection run by how many of its cells the other runs
+    also find.
+
+    Each run's vote is weighted by how well the run itself agrees with the
+    others, and the weights are refined until they settle, so runs full of
+    noise, which agree with nobody, lose their say.
+
+    Parameters
+    ----------
+    cells : dict
+        Each run's cells, as lists of (ypix, xpix) arrays.
+    shape : tuple
+        The frame's shape.
+    iou : float
+        Two ROIs are the same cell when their intersection over union is at
+        least this.
+    support : float
+        A cell is agreed when the other runs that find it hold at least this
+        fraction of the other runs' weight.
+    iterations : int
+        How many times the weights are refined.
+
+    Returns
+    -------
+    agreed : dict
+        Each run's cells: whether each is agreed.
+    scores : dict
+        Each run's score: the harmonic mean of its agreement (the fraction
+        of its cells that are agreed) and its coverage (its number of
+        agreed cells over the most any run has), from 0 to 1.
+    """
+    runs = list(cells)
+    matrices = {run: roi_matrix(cells[run], shape) for run in runs}
+    # found[run][other]: which of run's cells other also finds
+    found = {
+        run: {
+            other: best_overlaps(matrices[run], matrices[other]) >= iou
+            for other in runs
+            if other != run and cells[other] and cells[run]
+        }
+        for run in runs
+    }
+    weights = {run: 1.0 if cells[run] else 0.0 for run in runs}
+    for _ in range(iterations):
+        cell_support = {}
+        for run in runs:
+            total = sum(weights[other] for other in found[run])
+            votes = sum(
+                weights[other] * hit for other, hit in found[run].items()
+            )
+            cell_support[run] = (
+                votes / total if total else np.zeros(len(cells[run]))
+            )
+        weights = {
+            run: float(np.mean(cell_support[run])) if cells[run] else 0.0
+            for run in runs
+        }
+    agreed = {run: np.asarray(cell_support[run]) >= support for run in runs}
+    most = max((hits.sum() for hits in agreed.values()), default=0)
+    scores = {}
+    for run, hits in agreed.items():
+        agreement = hits.mean() if len(hits) else 0.0
+        coverage = hits.sum() / most if most else 0.0
+        total = agreement + coverage
+        scores[run] = 2 * agreement * coverage / total if total else 0.0
+    return agreed, scores
+
+
 def column_correlations(a, b):
     """The correlation of each column of a with the same column of b."""
     a = (a - a.mean(axis=0)) / a.std(axis=0)
@@ -440,6 +598,27 @@ def show_image(ax, image, title):
 def save_figure(figure, path):
     figure.savefig(path, dpi=90, bbox_inches="tight")
     plt.close(figure)
+
+
+def wrapped(name, width=42):
+    """A run name broken over lines, to fit a panel's title."""
+    return "\n".join(textwrap.wrap(name, width))
+
+
+def rank_title(rank, name, chosen):
+    """A panel title: the run's rank, whether it's chosen, and its name."""
+    mark = "  (chosen)" if name == chosen else ""
+    return f"#{rank}{mark}\n{wrapped(name)}"
+
+
+def top_list(table, chosen, column, label, count=5):
+    """The best runs of a ranked table, as a numbered Markdown list."""
+    lines = []
+    for rank, name in enumerate(table.index[:count], start=1):
+        mark = " **(chosen)**" if name == chosen else ""
+        value = table.loc[name, column]
+        lines.append(f"{rank}. `{name}`: {label} {value:.3g}{mark}")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- #
@@ -654,6 +833,41 @@ class Search:
             )
         return name or automatic
 
+    # ---- The runs of each stage
+
+    def run_list(self, stage):
+        """The settings of a stage's runs ("motion", "detection" or "traces"),
+        keeping only those the runs input names for it, if it names any.
+        """
+        if stage == "motion":
+            runs = motion_runs(self.inputs["bounds"])
+        elif stage == "detection":
+            runs = detection_runs(self.inputs["cellpose_img"])
+            if self.inputs["caiman_python"]:
+                runs += caiman_runs()
+        else:
+            runs = trace_runs()
+        keep = (self.inputs["runs"] or {}).get(stage)
+        if keep:
+            unknown = sorted(set(keep) - {run_name(s) for s in runs})
+            if unknown:
+                raise ValueError(f"Unknown {stage} runs in runs: {unknown}")
+            # The config's trace settings always run: the others are
+            # compared with them
+            runs = [
+                s
+                for s in runs
+                if run_name(s) in keep or (stage == "traces" and not s)
+            ]
+        return runs
+
+    def settings_of(self, stage, name):
+        """The settings of one run of a stage, by its name."""
+        for settings in self.run_list(stage):
+            if run_name(settings) == name:
+                return settings
+        raise ValueError(f"{name} isn't a {stage} run of this search")
+
     # ---- Stage 1: motion correction
 
     def mc_method_and_settings(self, settings):
@@ -672,49 +886,108 @@ class Search:
         )
         return method, {**base, **own}
 
-    def motion_correction(self):
+    def motion_folder(self, name):
+        return self.run_root / "motion_correction" / name
+
+    def movie_folder(self, name):
+        """Where a motion correction run's registered movie is written."""
+        return self.motion_folder(name) / "movie"
+
+    def motion_run(self, name):
+        """Estimate one run's motion and save it; no movie is written."""
+        settings = self.settings_of("motion", name)
+        folder = self.motion_folder(name)
+        method, method_settings = self.mc_method_and_settings(settings)
+        say(f"Motion correction: {name}")
+
+        def run():
+            # As the pipeline's estimate_motion does, on the frames read
+            # once: the motion of the motion channel
+            reference = self.channel_imaging(
+                self.mc_config.get("motion_channel_name")
+                or self.inputs["channel_name"]
+            )
+            motion = compute_motion(
+                imaging=reference, method=method, settings=method_settings
+            )
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(folder / "motion.pkl", "wb") as file:
+                pickle.dump(motion.to_dict(), file)
+
+        return self.run_once(folder, run, settings)
+
+    def registered(self, name):
+        """One run's registered movie, applied as frames are read, and its
+        motion.
+        """
+        method, _ = self.mc_method_and_settings(
+            self.settings_of("motion", name)
+        )
+        with open(self.motion_folder(name) / "motion.pkl", "rb") as file:
+            motion = Motion.from_dict(pickle.load(file), imaging=self.imaging)
+        registered = register_motion(
+            imaging=self.imaging, motion=motion, method=method
+        )
+        return registered, motion
+
+    def write_movie(self, name):
+        """Write one run's registered movie, which detection reads, and
+        delete the other runs' movies, which can be written again from their
+        saved motion.
+        """
+        movie = self.movie_folder(name)
+        say(f"Writing the registered movie of {name}")
+        registered, _ = self.registered(name)
+        self.run_once(
+            movie,
+            lambda: registered.save(
+                format="binary", folder=movie, overwrite=True
+            ),
+            self.settings_of("motion", name),
+        )
+        for other in (self.run_root / "motion_correction").glob("*/movie"):
+            if other != movie:
+                shutil.rmtree(other)
+                self.done_file(other).unlink(missing_ok=True)
+        return movie
+
+    @staticmethod
+    def _score_cache(folder):
+        """A run's saved scores, unless its motion has changed since."""
+        path = folder / "scores.pkl"
+        motion = folder / "motion.pkl"
+        if not path.exists() or path.stat().st_mtime < motion.stat().st_mtime:
+            return None
+        with open(path, "rb") as file:
+            return pickle.load(file)
+
+    def motion_correction(self, save_movie=True):
+        """Run every motion correction run not done yet, score them all,
+        choose one, and draw the figures. With save_movie, also write the
+        chosen run's registered movie.
+        """
         say("== Stage 1: motion correction")
         runs = {}
-        for settings in motion_runs(self.inputs["bounds"]):
+        for settings in self.run_list("motion"):
             name = run_name(settings)
-            folder = self.run_root / "motion_correction" / name
-            method, method_settings = self.mc_method_and_settings(settings)
-            say(f"Motion correction: {name}")
-
-            def run():
-                # As the pipeline's estimate_motion does, on the frames read
-                # once: the motion of the motion channel
-                reference = self.channel_imaging(
-                    self.mc_config.get("motion_channel_name")
-                    or self.inputs["channel_name"]
-                )
-                motion = compute_motion(
-                    imaging=reference, method=method, settings=method_settings
-                )
-                folder.mkdir(parents=True, exist_ok=True)
-                with open(folder / "motion.pkl", "wb") as file:
-                    pickle.dump(motion.to_dict(), file)
-
-            seconds = self.run_once(folder, run, settings)
-            with open(folder / "motion.pkl", "rb") as file:
-                motion = Motion.from_dict(
-                    pickle.load(file), imaging=self.imaging
-                )
+            seconds = self.motion_run(name)
+            registered, motion = self.registered(name)
             runs[name] = {
-                "folder": folder,
+                "folder": self.motion_folder(name),
                 "settings": settings,
-                "method": method,
                 "seconds": seconds,
                 # Registered as frames are read, so no movie is written
-                "registered": register_motion(
-                    imaging=self.imaging, motion=motion, method=method
-                ),
+                "registered": registered,
                 "motion": motion,
             }
 
         say("Scoring the registered movies")
         for run in runs.values():
-            run["mean"] = mean_image(run["registered"])
+            run["cache"] = self._score_cache(run["folder"]) or {}
+            if "mean" in run["cache"]:
+                run["mean"] = run["cache"]["mean"]
+            else:
+                run["mean"] = mean_image(run["registered"])
             shape = run["mean"].shape
             run["yrange"] = _common_range(run["motion"].yranges) or [
                 0,
@@ -736,9 +1009,22 @@ class Search:
         crop = (slice(y0, y1), slice(x0, x1))
         rows = []
         for name, run in runs.items():
-            run["correlations"] = frame_correlations(
-                run["registered"], run["mean"], crop
-            )
+            # Reused while the region in view is the same
+            if run["cache"].get("crop") == (y0, y1, x0, x1):
+                run["correlations"] = run["cache"]["correlations"]
+            else:
+                run["correlations"] = frame_correlations(
+                    run["registered"], run["mean"], crop
+                )
+            with open(run["folder"] / "scores.pkl", "wb") as file:
+                pickle.dump(
+                    {
+                        "mean": run["mean"],
+                        "crop": (y0, y1, x0, x1),
+                        "correlations": run["correlations"],
+                    },
+                    file,
+                )
             rows.append(
                 {
                     "run": name,
@@ -756,7 +1042,9 @@ class Search:
             .set_index("run")
             .sort_values("frame_correlation", ascending=False)
         )
+        self.mc_table.insert(0, "rank", range(1, len(self.mc_table) + 1))
         self.best_mc = self.chosen("mc", runs, self.mc_table.index[0])
+        self.best_movie = self.movie_folder(self.best_mc)
         say(f"Chosen: {self.best_mc}")
 
         # Mean images, full frame and a zoom on the centre, where blur from
@@ -767,7 +1055,7 @@ class Search:
         half = min(y1 - y0, x1 - x0) // 6
         for i, name in enumerate(self.mc_table.index):
             mean = runs[name]["mean"]
-            show_image(axes[0, i], mean, name)
+            show_image(axes[0, i], mean, rank_title(i + 1, name, self.best_mc))
             show_image(
                 axes[1, i],
                 mean[cy - half : cy + half, cx - half : cx + half],
@@ -776,14 +1064,43 @@ class Search:
         figure.tight_layout()
         save_figure(figure, self.figures_folder / "mean_images.png")
 
+        # The 5 best runs, in order, with their frame correlation
+        top = list(self.mc_table.index[:5])
+        figure, axes = plt.subplots(
+            2, len(top), figsize=(5 * len(top), 10), squeeze=False
+        )
+        for i, name in enumerate(top):
+            mean = runs[name]["mean"]
+            score = self.mc_table.loc[name, "frame_correlation"]
+            show_image(
+                axes[0, i],
+                mean,
+                f"{rank_title(i + 1, name, self.best_mc)}\n"
+                f"frame correlation {score:.3f}",
+            )
+            show_image(
+                axes[1, i],
+                mean[cy - half : cy + half, cx - half : cx + half],
+                "centre zoom",
+            )
+        figure.suptitle("The 5 best motion correction runs", fontsize=12)
+        # Room at the top for the figure's title
+        figure.tight_layout(rect=(0, 0, 1, 0.94))
+        save_figure(figure, self.figures_folder / "best_motion_correction.png")
+
         # Correlation of each sampled frame: dips mark frames that stayed
         # misaligned
         figure, ax = plt.subplots(figsize=(12, 3))
         # One colour per run: the default cycle repeats after 10
         colours = plt.cm.tab20(np.linspace(0, 1, max(len(runs), 2)))
-        for colour, name in zip(colours, self.mc_table.index):
+        for rank, (colour, name) in enumerate(
+            zip(colours, self.mc_table.index), start=1
+        ):
             ax.plot(
-                runs[name]["correlations"], label=name, lw=0.8, color=colour
+                runs[name]["correlations"],
+                label=f"#{rank} {name}",
+                lw=0.8,
+                color=colour,
             )
         ax.set_xlabel("sampled frame")
         ax.set_ylabel("correlation with mean")
@@ -797,31 +1114,109 @@ class Search:
         )
         save_figure(figure, self.figures_folder / "frame_correlation.png")
 
-        self._save_chosen_movie()
-
-    def _save_chosen_movie(self):
-        """Write the chosen run's registered movie, which detection reads, and
-        delete the other runs' movies, which can be written again from their
-        saved motion.
-        """
-        best = self.mc_runs[self.best_mc]
-        self.best_movie = best["folder"] / "movie"
-        say(f"Writing the registered movie of {self.best_mc}")
-        self.run_once(
-            self.best_movie,
-            lambda: best["registered"].save(
-                format="binary", folder=self.best_movie, overwrite=True
-            ),
-            best["settings"],
-        )
-        for movie in (self.run_root / "motion_correction").glob("*/movie"):
-            if movie != self.best_movie:
-                shutil.rmtree(movie)
-                self.done_file(movie).unlink(missing_ok=True)
+        if save_movie:
+            self.write_movie(self.best_mc)
 
     # ---- Stage 2: cell detection
 
+    def seg_folder(self, mc, name):
+        return self.run_root / "segmentation" / mc / name
+
+    def detection_run(self, mc, name):
+        """Run one detection run on the registered movie of motion
+        correction run mc.
+        """
+        settings = self.settings_of("detection", name)
+        folder = self.seg_folder(mc, name)
+        say(f"Detection: {name}")
+        if settings["algorithm"] == "caiman":
+            run = lambda: self._run_caiman(folder, settings, mc)  # noqa: E731
+        else:
+            run = lambda: detect_rois(  # noqa: E731
+                self.movie_folder(mc),
+                folder,
+                method=self.seg_config["method"],
+                settings={**self.seg_config["settings"], **settings},
+            )
+        return self.run_once(folder, run, settings)
+
+    def caiman_movie(self, mc):
+        """The registered movie of motion correction run mc as a (frames,
+        height, width) .npy file, which photon-mosaic's run_caiman.py reads,
+        written once and shared by the CaImAn runs.
+        """
+        path = self.run_root / "caiman" / mc / "movie.npy"
+
+        def write():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            movie = load(self.movie_folder(mc))
+            frames = movie.get_total_frames()
+            tmp = path.with_name("movie.tmp.npy")
+            # Plain ints: numpy 2 writes numpy ints into the file's header as
+            # np.int64(...), which numpy can't read back
+            shape = (int(frames), *(int(n) for n in movie.shape[:2]))
+            out = np.lib.format.open_memmap(
+                tmp, mode="w+", dtype=movie.get_dtype(), shape=shape
+            )
+            for start in range(0, frames, 500):
+                end = min(start + 500, frames)
+                out[start:end] = movie.get_series(start, end)[..., 0]
+            out.flush()
+            del out
+            # Renamed once complete, so an interruption leaves no damaged file
+            tmp.replace(path)
+
+        self.run_once(path, write, {"movie": mc})
+        return path
+
+    def _run_caiman(self, folder, settings, mc):
+        """Detect cells with CaImAn's CNMF (corr_pnr initialisation), by
+        running photon-mosaic's examples/run_caiman.py in the CaImAn
+        environment, and save its components as the run's ROIs.
+        """
+        script = self.inputs["caiman_script"]
+        if not script:
+            raise ValueError(
+                "Set caiman_script to photon-mosaic's examples/run_caiman.py"
+            )
+        movie = self.caiman_movie(mc)
+        folder.mkdir(parents=True, exist_ok=True)
+        # Named after the run: CaImAn names its working files after it, so
+        # runs side by side don't overwrite each other's
+        result = folder / f"{folder.name}.npz"
+        imaging = load(self.movie_folder(mc))
+        processes = os.environ.get("SLURM_CPUS_PER_TASK") or os.cpu_count()
+        command = [
+            self.inputs["caiman_python"], str(script),
+            "--mode", "corr_pnr",
+            "--movie", str(movie),
+            "--out", str(result),
+            "--fs", str(imaging.sampling_frequency),
+            "--gSig", str(settings["gSig"]),
+            "--min-corr", str(settings["min_corr"]),
+            "--min-pnr", str(settings["min_pnr"]),
+            "--max-components", str(settings["max_components"]),
+            "--n-processes", str(processes),
+        ]  # fmt: skip
+        if self.inputs["caiman_max_frames"]:
+            command += ["--max-frames", str(self.inputs["caiman_max_frames"])]
+        try:
+            subprocess.run(command, check=True, cwd=folder)
+        finally:
+            # CaImAn's float32 working copies of the movie, one per run
+            for place in (movie.parent, folder):
+                for leftover in place.glob(f"{result.stem}_*"):
+                    if leftover.suffix in (".mmap", ".npy"):
+                        leftover.unlink()
+        rois = caiman_rois(
+            result, imaging.shape[:2], imaging.sampling_frequency
+        )
+        rois.save(format="binary", folder=folder / "rois", overwrite=True)
+
     def detection(self):
+        """Run every detection run not done yet on the chosen registered
+        movie, compare their cells, choose one, and draw the figures.
+        """
         say("== Stage 2: cell detection")
         try:
             import cellpose  # noqa: F401
@@ -833,20 +1228,10 @@ class Search:
 
         threshold = self.inputs["classifier_threshold"]
         folders, settings_of, rows, results = {}, {}, [], {}
-        for settings in detection_runs(self.inputs["cellpose_img"]):
+        for settings in self.run_list("detection"):
             name = run_name(settings)
-            folder = self.run_root / "segmentation" / self.best_mc / name
-            say(f"Detection: {name}")
-            seconds = self.run_once(
-                folder,
-                lambda: detect_rois(
-                    self.best_movie,
-                    folder,
-                    method=self.seg_config["method"],
-                    settings={**self.seg_config["settings"], **settings},
-                ),
-                settings,
-            )
+            folder = self.seg_folder(self.best_mc, name)
+            seconds = self.detection_run(self.best_mc, name)
             rois = load(folder / "rois")
             pixels, probability = roi_pixels(rois), cell_probability(rois)
             is_cell = probability >= threshold
@@ -872,31 +1257,89 @@ class Search:
                 }
             )
         self.seg_folders, self.seg_run_settings = folders, settings_of
-        self.seg_table = pd.DataFrame(rows).set_index("run")
-        self.best_seg = self.chosen(
-            "seg", folders, self.seg_table["cells"].idxmax()
+        table = pd.DataFrame(rows).set_index("run")
+
+        # Real cells are found by many runs; noise is found by few
+        say("Comparing the runs' cells")
+        mean = self.mc_runs[self.best_mc]["mean"]
+        cells = {
+            name: [p for p, keep in zip(pixels, is_cell) if keep]
+            for name, (pixels, is_cell) in results.items()
+        }
+        agreed, scores = consensus(
+            cells,
+            mean.shape,
+            self.inputs["consensus_iou"],
+            self.inputs["consensus_support"],
         )
+        table.insert(2, "agreed", [int(agreed[n].sum()) for n in table.index])
+        table.insert(
+            3,
+            "agreement",
+            [
+                agreed[n].mean() if len(agreed[n]) else np.nan
+                for n in table.index
+            ],
+        )
+        table.insert(4, "consensus", [scores[n] for n in table.index])
+        table = table.sort_values(["consensus", "agreed"], ascending=False)
+        table.insert(0, "rank", range(1, len(table) + 1))
+        self.seg_table = table
+        self.best_seg = self.chosen("seg", folders, table.index[0])
         say(f"Chosen: {self.best_seg}")
 
-        mean = self.mc_runs[self.best_mc]["mean"]
-        n_cols = min(3, len(results))
-        n_rows = math.ceil(len(results) / n_cols)
-        figure, axes = plt.subplots(
-            n_rows, n_cols, figsize=(6 * n_cols, 6 * n_rows), squeeze=False
-        )
-        for ax, (name, (pixels, is_cell)) in zip(axes.flat, results.items()):
+        red = np.array([1.0, 0.0, 0.0, 0.6])
+
+        def draw(ax, rank, name):
+            pixels, is_cell = results[name]
+            found = agreed[name]
             show_image(
-                ax, mean, f"{name}\n{is_cell.sum()} cells / {len(pixels)} ROIs"
+                ax,
+                mean,
+                f"{rank_title(rank, name, self.best_seg)}\n"
+                f"{found.sum()} agreed / {is_cell.sum()} cells / "
+                f"{len(pixels)} ROIs, consensus {scores[name]:.2f}",
             )
-            ax.imshow(
-                roi_overlay(
-                    [p for p, keep in zip(pixels, is_cell) if keep], mean.shape
-                )
+            # Agreed cells in colour, cells no other run agrees on in red
+            overlay = roi_overlay(
+                [p for p, keep in zip(cells[name], found) if keep], mean.shape
             )
-        for ax in axes.flat:
-            ax.axis("off")
-        figure.tight_layout()
-        save_figure(figure, self.figures_folder / "rois.png")
+            for (ypix, xpix), keep in zip(cells[name], found):
+                if not keep:
+                    overlay[ypix, xpix] = red
+            ax.imshow(overlay)
+
+        def draw_runs(names, n_cols, size, path, title=None):
+            n_rows = math.ceil(len(names) / n_cols)
+            figure, axes = plt.subplots(
+                n_rows,
+                n_cols,
+                figsize=(size * n_cols, size * n_rows + 1),
+                squeeze=False,
+            )
+            for rank, (ax, name) in enumerate(zip(axes.flat, names), start=1):
+                draw(ax, rank, name)
+            for ax in axes.flat:
+                ax.axis("off")
+            if title:
+                figure.suptitle(title, fontsize=12)
+                # Room at the top for the figure's title
+                figure.tight_layout(rect=(0, 0, 1, 0.9))
+            else:
+                figure.tight_layout()
+            save_figure(figure, path)
+
+        names = list(self.seg_table.index)
+        draw_runs(
+            names, min(3, len(names)), 6, self.figures_folder / "rois.png"
+        )
+        draw_runs(
+            names[:5],
+            min(5, len(names)),
+            6,
+            self.figures_folder / "best_detection.png",
+            "The 5 best detection runs, by consensus",
+        )
 
     # ---- Stage 3: neuropil, fluorescence and dF/F
 
@@ -907,14 +1350,34 @@ class Search:
             **settings.get(step, {}),
         }
 
-    def _run_traces(self, folder, settings):
-        best_seg_folder = self.seg_folders[self.best_seg]
+    def trace_folder(self, mc, seg, name):
+        return self.run_root / "traces" / mc / seg / name
+
+    def trace_run(self, mc, seg, name):
+        """Extract one trace run's traces from the ROIs of detection run seg,
+        on the registered movie of motion correction run mc.
+        """
+        settings = self.settings_of("traces", name)
+        folder = self.trace_folder(mc, seg, name)
+        say(f"Traces: {name}")
+        return self.run_once(
+            folder,
+            lambda: self._run_traces(
+                folder,
+                settings,
+                self.movie_folder(mc),
+                self.seg_folder(mc, seg),
+            ),
+            settings,
+        )
+
+    def _run_traces(self, folder, settings, movie, seg_folder):
         if "background" in settings:
             # The pipeline's neuropil rule only makes the ring, so a CNMF
             # background is fitted here
             analyzer = create_roi_analyzer(
-                load(best_seg_folder / "rois"),
-                load(self.best_movie),
+                load(seg_folder / "rois"),
+                load(movie),
                 format="binary_folder",
                 folder=folder,
                 overwrite=True,
@@ -922,8 +1385,8 @@ class Search:
             analyzer.compute("background", **settings["background"])
         else:
             create_analyzer_with_neuropil(
-                self.best_movie,
-                best_seg_folder,
+                movie,
+                seg_folder,
                 folder,
                 self.step_params(settings, "neuropil"),
             )
@@ -935,6 +1398,9 @@ class Search:
         )
 
     def traces(self):
+        """Run every trace run not done yet on the chosen ROIs, score them,
+        choose one, and draw the figure.
+        """
         say("== Stage 3: neuropil, fluorescence and dF/F")
         self.trace_table, self.best_traces, self.trace_run_settings = (
             None,
@@ -950,15 +1416,10 @@ class Search:
             return
         threshold = self.inputs["classifier_threshold"]
         folders, settings_of, rows, results = {}, {}, [], {}
-        for settings in trace_runs():
+        for settings in self.run_list("traces"):
             name = run_name(settings)
-            folder = (
-                self.run_root / "traces" / self.best_mc / self.best_seg / name
-            )
-            say(f"Traces: {name}")
-            seconds = self.run_once(
-                folder, lambda: self._run_traces(folder, settings), settings
-            )
+            folder = self.trace_folder(self.best_mc, self.best_seg, name)
+            seconds = self.trace_run(self.best_mc, self.best_seg, name)
             analyzer = load(folder)
             fluorescence = analyzer.get_extension("fluorescence")
             df_over_f = analyzer.get_extension("df_over_f")
@@ -1059,6 +1520,9 @@ class Search:
                 },
             },
         }
+        if self.seg_run_settings[self.best_seg]["algorithm"] == "caiman":
+            # The pipeline has no CaImAn detection: keep the config's
+            config["segmentation"] = self.seg_config
         trace_settings = self.trace_run_settings.get(self.best_traces, {})
         for step, key in CONFIG_KEYS.items():
             config[key] = self.step_params(trace_settings, step)
@@ -1131,6 +1595,22 @@ class Search:
                 "than the test recording, so each ROI's baseline is a "
                 "single value and the ΔF/F settings are only roughly tested."
             )
+        if self.seg_run_settings[self.best_seg]["algorithm"] == "caiman":
+            caveats.append(
+                f"The chosen detection run, {self.best_seg}, is CaImAn's "
+                "CNMF, which the pipeline can't run: config.yaml keeps the "
+                "config's segmentation settings. Using CaImAn's cells in the "
+                "pipeline needs a CNMF backend in photon-mosaic."
+            )
+        if any(
+            s["algorithm"] == "caiman" for s in self.seg_run_settings.values()
+        ):
+            caveats.append(
+                "CaImAn's runs count every component as a cell: "
+                "photon-mosaic's run_caiman.py doesn't evaluate them, so "
+                "their cells aren't filtered as suite2p's classifier filters "
+                "suite2p's."
+            )
         if self.trace_table is None:
             caveats.append(
                 f"The chosen detection run, {self.best_seg}, found no ROIs, "
@@ -1167,6 +1647,17 @@ class Search:
             version("photon-mosaic-pipeline"),
         )
         threshold = self.inputs["classifier_threshold"]
+        support = self.inputs["consensus_support"]
+        overlap = self.inputs["consensus_iou"]
+        mc_top = top_list(
+            self.mc_table,
+            self.best_mc,
+            "frame_correlation",
+            "frame correlation",
+        )
+        seg_top = top_list(
+            self.seg_table, self.best_seg, "consensus", "consensus"
+        )
 
         return f"""# Parameter search: {self.search_name}
 
@@ -1206,6 +1697,12 @@ reused.
 
 Chosen: `{self.best_mc}`.
 
+The 5 best runs, by frame correlation:
+
+{mc_top}
+
+![The 5 best motion correction runs](figures/best_motion_correction.png)
+
 - **frame_correlation**: the mean correlation of each frame with the mean
   image, on the area every run kept in view. Higher means the frames line up
   better.
@@ -1225,9 +1722,34 @@ Chosen: `{self.best_mc}`.
 
 Chosen: `{self.best_seg}`, on the movie chosen in step 1.
 
+The 5 best runs, by consensus (see below):
+
+{seg_top}
+
+![The 5 best detection runs, numbered](figures/best_detection.png)
+
 An ROI counts as a cell when suite2p's classifier gives it a probability of
 at least {threshold}. The `cells_p` columns give the count at other
-thresholds. More cells isn't always better, so check the overlays.
+thresholds.
+
+More cells isn't better when the extra ones are noise, so the runs are
+compared with each other: a real cell is found by many runs, noise by few.
+Two ROIs are the same cell when they overlap by at least {overlap:.0%}
+(intersection over union). Each run's vote is weighted by how well that run
+agrees with the others, so runs full of noise lose their say, and a cell is
+**agreed** when the runs that find it hold at least {support:.0%} of the other
+runs' weight.
+
+- **agreed**: the run's number of agreed cells.
+- **agreement**: the fraction of the run's cells that are agreed. Noise
+  lowers it.
+- **consensus**: the harmonic mean of the agreement and the run's agreed
+  cells over the most any run has, from 0 to 1. It's highest for a run that
+  finds many cells and few that no other run finds. The run with the highest
+  consensus is chosen unless `chosen_seg` is set.
+
+In the figure, agreed cells are in colour and the cells no other run agrees
+on are in red.
 
 {results_table(self.seg_table, self.best_seg)}
 
@@ -1244,7 +1766,9 @@ thresholds. More cells isn't always better, so check the overlays.
 - `inputs.yaml`: the inputs of this search.
 - `motion_correction.csv`, `detection.csv`, `traces.csv`: the tables above,
   unrounded.
-- `figures/`: the figures above.
+- `figures/`: the figures above. `best_motion_correction.png` and
+  `best_detection.png` show the 5 best runs of each step, numbered; the other
+  figures show every run, numbered by rank.
 - The runs themselves are in `{self.run_root.resolve()}`: each motion
   correction run's motion, the chosen run's registered movie, and the ROIs and
   traces.

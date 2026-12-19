@@ -6,9 +6,9 @@
 #   sbatch parameter_search/search.sbatch parameter_search/inputs.yaml
 #
 # The search's report, tables, figures and chosen config are saved in the
-# project's derivatives/photon-mosaic-pipeline/parameter_search/<subject>_<session>_<date>/
-# folder. Run it again with chosen runs set in the inputs file to redo only
-# what depends on them: finished runs are reused.
+# project's parameter-search/<subject>_<session>_<date>/ folder, next to its
+# rawdata/ and derivatives/ folders. Run it again with chosen runs set in the
+# inputs file to redo only what depends on them: finished runs are reused.
 
 #SBATCH --job-name=parameter-search
 #SBATCH --partition=gpu

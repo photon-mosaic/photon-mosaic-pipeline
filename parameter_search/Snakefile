@@ -1,0 +1,236 @@
+"""The parameter search as a Snakemake workflow: every run is its own job.
+
+From the root of the photon-mosaic-pipeline repository:
+
+    # On this computer, 4 jobs at a time (on an Apple-silicon Mac, add
+    # --scheduler greedy: the default scheduler's solver is an Intel binary)
+    snakemake -s parameter_search/Snakefile --cores 4 \
+        --config inputs=parameter_search/inputs.yaml
+
+    # On the cluster, one SLURM job per run (see parameter_search/slurm/)
+    snakemake -s parameter_search/Snakefile --profile parameter_search/slurm \
+        --config inputs=parameter_search/inputs.yaml
+
+It takes the same inputs, runs the same steps (the functions of search.py)
+and saves the same results as ``python parameter_search/search.py``, but runs
+the runs of each stage side by side:
+
+    frames ─► motion_run (each) ─► choose_motion ─► movie
+          ─► detection_run / caiman_run (each) ─► choose_detection
+          ─► trace_run (each) ─► report
+
+The choose steps are checkpoints: they pick the best run of their stage, or
+the chosen_* input, and the next stage runs on it. Each step writes the done
+file search.py writes, so the two share their runs, and Snakemake reruns a
+step only if its done file is missing or its inputs changed. Changing a
+chosen_* input reruns its choose step and the steps after it.
+"""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, workflow.basedir)
+from search import Search, run_name  # noqa: E402
+
+search = Search(config["inputs"])
+ROOT = search.run_root
+
+MOTION = [run_name(s) for s in search.run_list("motion")]
+DETECTION = search.run_list("detection")
+SUITE2P = [run_name(s) for s in DETECTION if s["algorithm"] != "caiman"]
+CAIMAN = [run_name(s) for s in DETECTION if s["algorithm"] == "caiman"]
+TRACES = [run_name(s) for s in search.run_list("traces")]
+
+# The channels copied once before motion correction: the one processed and
+# the one the motion is estimated on
+CHANNELS = {}
+if search.inputs["copy_frames"]:
+    processed = search.inputs["channel_name"]
+    for channel in {
+        processed,
+        search.mc_config.get("motion_channel_name") or processed,
+    }:
+        CHANNELS[run_name({"channel": channel or "frames"})] = channel
+
+
+def done(*parts):
+    """The done file a step writes when it finishes, as search.py does."""
+    return str(search.done_file(ROOT.joinpath(*parts)))
+
+
+def one_of(names):
+    """A wildcard pattern matching only these names."""
+    return "|".join(re.escape(name) for name in names) or "(?!)"
+
+
+def choices(stage, **values):
+    """A file of the inputs a choose step depends on, rewritten only when
+    they change: a choose step takes it as an input, so changing a chosen_*
+    input reruns that step and the ones after it.
+    """
+    path = ROOT / "chosen" / f"{stage}_inputs.json"
+    text = json.dumps(values, sort_keys=True)
+    if not path.exists() or path.read_text() != text:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return str(path)
+
+
+inputs = search.inputs
+MOTION_CHOICES = choices("motion", chosen_mc=inputs["chosen_mc"])
+DETECTION_CHOICES = choices(
+    "detection",
+    chosen_mc=inputs["chosen_mc"],
+    chosen_seg=inputs["chosen_seg"],
+    classifier_threshold=inputs["classifier_threshold"],
+    consensus_iou=inputs["consensus_iou"],
+    consensus_support=inputs["consensus_support"],
+)
+REPORT_CHOICES = choices(
+    "report",
+    chosen_mc=inputs["chosen_mc"],
+    chosen_seg=inputs["chosen_seg"],
+    chosen_traces=inputs["chosen_traces"],
+    classifier_threshold=inputs["classifier_threshold"],
+)
+
+
+def chosen(stage):
+    """The run a choose step picked: read once the checkpoint has run."""
+    step = {"motion": checkpoints.choose_motion, "detection": checkpoints.choose_detection}
+    return json.loads(Path(step[stage].get().output[0]).read_text())
+
+
+wildcard_constraints:
+    mc=one_of(MOTION),
+    seg=one_of(SUITE2P + CAIMAN),
+    trace=one_of(TRACES),
+    channel=one_of(CHANNELS),
+
+
+rule all:
+    input:
+        str(ROOT / "report.json"),
+
+
+rule frames:
+    output:
+        done("frames", "{channel}"),
+    run:
+        search.channel_imaging(CHANNELS[wildcards.channel])
+
+
+rule motion_run:
+    input:
+        [done("frames", key) for key in CHANNELS],
+    output:
+        done("motion_correction", "{mc}"),
+    run:
+        search.motion_run(wildcards.mc)
+
+
+checkpoint choose_motion:
+    input:
+        [done("motion_correction", mc) for mc in MOTION],
+        MOTION_CHOICES,
+    output:
+        str(ROOT / "chosen" / "motion.json"),
+    run:
+        search.motion_correction(save_movie=False)
+        Path(output[0]).write_text(json.dumps({"mc": search.best_mc}))
+
+
+rule movie:
+    input:
+        done("motion_correction", "{mc}"),
+    output:
+        done("motion_correction", "{mc}", "movie"),
+    run:
+        search.write_movie(wildcards.mc)
+
+
+rule caiman_movie:
+    input:
+        done("motion_correction", "{mc}", "movie"),
+    output:
+        done("caiman", "{mc}", "movie.npy"),
+    run:
+        search.caiman_movie(wildcards.mc)
+
+
+rule detection_run:
+    wildcard_constraints:
+        seg=one_of(SUITE2P),
+    input:
+        done("motion_correction", "{mc}", "movie"),
+    output:
+        done("segmentation", "{mc}", "{seg}"),
+    run:
+        search.detection_run(wildcards.mc, wildcards.seg)
+
+
+rule caiman_run:
+    wildcard_constraints:
+        seg=one_of(CAIMAN),
+    input:
+        done("motion_correction", "{mc}", "movie"),
+        done("caiman", "{mc}", "movie.npy"),
+    output:
+        done("segmentation", "{mc}", "{seg}"),
+    run:
+        search.detection_run(wildcards.mc, wildcards.seg)
+
+
+checkpoint choose_detection:
+    input:
+        lambda wildcards: [
+            done("segmentation", chosen("motion")["mc"], run_name(settings))
+            for settings in DETECTION
+        ],
+        DETECTION_CHOICES,
+    output:
+        str(ROOT / "chosen" / "detection.json"),
+    run:
+        search.motion_correction(save_movie=False)
+        search.detection()
+        rois = search.seg_table.loc[search.best_seg, "rois"]
+        Path(output[0]).write_text(
+            json.dumps(
+                {"mc": search.best_mc, "seg": search.best_seg, "rois": int(rois)}
+            )
+        )
+
+
+rule trace_run:
+    input:
+        done("motion_correction", "{mc}", "movie"),
+        done("segmentation", "{mc}", "{seg}"),
+    output:
+        done("traces", "{mc}", "{seg}", "{trace}"),
+    run:
+        search.trace_run(wildcards.mc, wildcards.seg, wildcards.trace)
+
+
+def report_inputs(wildcards):
+    picked = chosen("detection")
+    if picked["rois"] == 0:
+        # No cells: the report says why there are no traces
+        return [str(ROOT / "chosen" / "detection.json"), REPORT_CHOICES]
+    return [
+        done("traces", picked["mc"], picked["seg"], trace) for trace in TRACES
+    ] + [REPORT_CHOICES]
+
+
+rule report:
+    input:
+        report_inputs,
+    output:
+        str(ROOT / "report.json"),
+    run:
+        # Replays the stages, reusing every run, then saves the results
+        search.run()
+        Path(output[0]).write_text(
+            json.dumps({"results": str(search.search_folder)})
+        )

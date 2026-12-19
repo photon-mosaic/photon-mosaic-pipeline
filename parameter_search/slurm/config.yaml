@@ -1,0 +1,45 @@
+# Snakemake profile for running the parameter search on a SLURM cluster: one
+# job per run. From the root of the photon-mosaic-pipeline repository:
+#
+#   snakemake -s parameter_search/Snakefile --profile parameter_search/slurm \
+#       --config inputs=/path/to/inputs.yaml
+#
+# Snakemake itself must keep running while the jobs run: start it in tmux on
+# a login node. Set the partitions to your cluster's.
+
+executor: slurm
+# Jobs queued or running at once
+jobs: 40
+# Wait for files written on a compute node to appear on the shared disk
+latency-wait: 120
+# Rerun a job that was interrupted
+rerun-incomplete: true
+# Keep going with the other runs when one fails
+keep-going: true
+
+default-resources:
+  slurm_partition: "cpu"
+  mem_mb: 32000
+  runtime: 240
+  cpus_per_task: 4
+
+set-resources:
+  # suite2p registration and detection run on a GPU (with device: cuda)
+  motion_run:
+    slurm_partition: "gpu"
+    gres: "gpu:1"
+  detection_run:
+    slurm_partition: "gpu"
+    gres: "gpu:1"
+  # CaImAn runs on CPUs, in parallel processes
+  caiman_run:
+    cpus_per_task: 16
+    mem_mb: 64000
+    runtime: 600
+  # Scores and figures for every run: no GPU, but more memory
+  choose_motion:
+    mem_mb: 64000
+  choose_detection:
+    mem_mb: 64000
+  report:
+    mem_mb: 64000

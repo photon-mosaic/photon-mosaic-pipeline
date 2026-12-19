@@ -10,16 +10,20 @@
 # The NeuroBlueprint project of the recording (the folder that holds rawdata/)
 # and the session to search on, as its ses- folder name. The report, the
 # tables, the figures and the chosen config are saved in the project's
-# derivatives/photon-mosaic-pipeline/parameter_search/ folder.
+# parameter-search/ folder, next to rawdata/ and derivatives/ (set
+# results_root to save them somewhere else).
 project_path: /path/on/the/cluster/to/SaReSuKuMaRa_20260911_holography/cohort1
 session: ses-seq4-012_date-20261129T155224
 
-# Only the first frames of the session are used, read in place from its TIFFs
+# Only the first frames of the session are used
 num_frames: 10000
 
-# Where the runs are saved. Motion correction keeps only each run's motion and
-# the chosen run's registered movie (about 0.5 GB per 1000 frames), and the
-# traces grow with frames x cells: about 10 GB in all here.
+# Where the runs are saved. The frames used are copied here once per channel
+# (about 0.5 GB per 1000 frames per channel), and every run reads the copy:
+# opening the raw ScanImage file is slow on a network drive. Motion correction
+# keeps only each run's motion and the chosen run's registered movie, and the
+# traces grow with frames x cells: about 20 GB in all here. Set
+# copy_frames: false to read the raw TIFFs every time instead.
 output_root: /path/to/scratch/parameter_search
 
 # ScanImage TIFFs: the frame rate is read from the file
@@ -35,6 +39,27 @@ device: cuda
 # outliers from the stim light fill the max projection of suite2p's default
 # ("max_proj / meanImg"), and cellpose then finds no cells.
 cellpose_img: meanImg
+
+# CaImAn's CNMF as more detection runs, with photon-mosaic's
+# examples/run_caiman.py (corr_pnr initialisation), run in a separate CaImAn
+# environment, since CaImAn's packages clash with suite2p's. Make it once with:
+#   conda create -n caiman -c conda-forge caiman
+# Leave caiman_python empty for no CaImAn runs. The pipeline can't run
+# CaImAn's detection, so if a CaImAn run is chosen, config.yaml keeps the
+# config's segmentation settings.
+caiman_python:
+caiman_script:
+# CaImAn fits the whole field of view at once: run it on fewer frames if
+# it's too slow or runs out of memory (empty: every frame)
+caiman_max_frames:
+
+# Only run some of the runs, by name per stage, e.g. for a quick test:
+# runs:
+#   motion: [nonrigid-False]
+#   detection: [algorithm-cellpose_cellpose_img-meanImg_diameter-16x16]
+#   traces: []
+# The config's trace settings ("defaults") always run.
+runs:
 
 # The chosen run of each stage, by its name in the report's tables. Left empty,
 # each is picked automatically: the best frame correlation, the most cells,
