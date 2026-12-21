@@ -24,13 +24,16 @@ default-resources:
   cpus_per_task: 4
 
 set-resources:
-  # suite2p registration and detection run on a GPU (with device: cuda)
+  # suite2p registration and detection run on a GPU (with device: cuda).
+  # A named GPU type: recent torch builds don't run on older GPUs, such as
+  # the Quadro P5000 (Pascal) in the gpu partition. A4500s (Ampere) are
+  # plentiful there; a100, l40s or quadro_rtx_5000 also work.
   motion_run:
     slurm_partition: "gpu"
-    gres: "gpu:1"
+    gres: "gpu:a4500:1"
   detection_run:
     slurm_partition: "gpu"
-    gres: "gpu:1"
+    gres: "gpu:a4500:1"
   # Scores and figures for every run: no GPU, but more memory
   choose_motion:
     mem_mb: 64000
