@@ -554,20 +554,42 @@ def wrapped(name, width=42):
     return "\n".join(textwrap.wrap(name, width))
 
 
-def rank_title(rank, name, chosen):
-    """A panel title: the run's rank, whether it's chosen, and its name."""
+def rank_title(rank, total, name, chosen):
+    """A panel title: the run's rank out of all, whether it's chosen, and
+    its name.
+    """
     mark = "  (chosen)" if name == chosen else ""
-    return f"#{rank}{mark}\n{wrapped(name)}"
+    return f"#{rank} of {total}{mark}\n{wrapped(name)}"
 
 
-def top_list(table, chosen, column, label, count=5):
-    """The best runs of a ranked table, as a numbered Markdown list."""
+def best_and_worst(total, count=5):
+    """The ranks of the best runs and of the worst, for comparison: up to
+    count of each, the worst never repeating a best.
+    """
+    best = list(range(1, min(count, total) + 1))
+    worst = list(range(max(count, total - count) + 1, total + 1))
+    return best, worst
+
+
+def rank_list(table, chosen, column, label, ranks):
+    """Runs of a ranked table, by rank, as a numbered Markdown list."""
     lines = []
-    for rank, name in enumerate(table.index[:count], start=1):
+    for rank in ranks:
+        name = table.index[rank - 1]
         mark = " **(chosen)**" if name == chosen else ""
         value = table.loc[name, column]
         lines.append(f"{rank}. `{name}`: {label} {value:.3g}{mark}")
     return "\n".join(lines)
+
+
+def ranked_lists(table, chosen, column, label, best, worst):
+    """The best runs, and the worst for comparison, as Markdown lists."""
+    text = "The best runs:\n\n" + rank_list(table, chosen, column, label, best)
+    if worst:
+        text += "\n\nThe worst runs, for comparison:\n\n" + rank_list(
+            table, chosen, column, label, worst
+        )
+    return text
 
 
 # --------------------------------------------------------------------------- #
@@ -1002,7 +1024,9 @@ class Search:
         half = min(y1 - y0, x1 - x0) // 6
         for i, name in enumerate(self.mc_table.index):
             mean = runs[name]["mean"]
-            show_image(axes[0, i], mean, rank_title(i + 1, name, self.best_mc))
+            show_image(
+                axes[0, i], mean, rank_title(i + 1, n, name, self.best_mc)
+            )
             show_image(
                 axes[1, i],
                 mean[cy - half : cy + half, cx - half : cx + half],
@@ -1011,28 +1035,44 @@ class Search:
         figure.tight_layout()
         save_figure(figure, self.figures_folder / "mean_images.png")
 
-        # The 5 best runs, in order, with their frame correlation
-        top = list(self.mc_table.index[:5])
+        # The 5 best runs, in order, and the 5 worst below them, for
+        # comparison, with their frame correlation
+        best, worst = best_and_worst(n)
+        blocks = [best] + ([worst] if worst else [])
+        n_cols = len(best)
+        # Constrained layout leaves room for each panel's title
         figure, axes = plt.subplots(
-            2, len(top), figsize=(5 * len(top), 10), squeeze=False
+            2 * len(blocks),
+            n_cols,
+            figsize=(5 * n_cols, 10.5 * len(blocks)),
+            squeeze=False,
+            layout="constrained",
         )
-        for i, name in enumerate(top):
-            mean = runs[name]["mean"]
-            score = self.mc_table.loc[name, "frame_correlation"]
-            show_image(
-                axes[0, i],
-                mean,
-                f"{rank_title(i + 1, name, self.best_mc)}\n"
-                f"frame correlation {score:.3f}",
-            )
-            show_image(
-                axes[1, i],
-                mean[cy - half : cy + half, cx - half : cx + half],
-                "centre zoom",
-            )
-        figure.suptitle("The 5 best motion correction runs", fontsize=12)
-        # Room at the top for the figure's title
-        figure.tight_layout(rect=(0, 0, 1, 0.94))
+        for block, ranks in enumerate(blocks):
+            for i in range(n_cols):
+                full, zoom = axes[2 * block, i], axes[2 * block + 1, i]
+                if i >= len(ranks):
+                    full.axis("off")
+                    zoom.axis("off")
+                    continue
+                name = self.mc_table.index[ranks[i] - 1]
+                mean = runs[name]["mean"]
+                score = self.mc_table.loc[name, "frame_correlation"]
+                show_image(
+                    full,
+                    mean,
+                    f"{rank_title(ranks[i], n, name, self.best_mc)}\n"
+                    f"frame correlation {score:.3f}",
+                )
+                show_image(
+                    zoom,
+                    mean[cy - half : cy + half, cx - half : cx + half],
+                    "centre zoom",
+                )
+        title = "The best motion correction runs"
+        if worst:
+            title += " (top) and the worst (bottom)"
+        figure.suptitle(title, fontsize=14)
         save_figure(figure, self.figures_folder / "best_motion_correction.png")
 
         # Correlation of each sampled frame: dips mark frames that stayed
@@ -1164,13 +1204,15 @@ class Search:
 
         red = np.array([1.0, 0.0, 0.0, 0.6])
 
+        total = len(self.seg_table)
+
         def draw(ax, rank, name):
             pixels, is_cell = results[name]
             found = agreed[name]
             show_image(
                 ax,
                 mean,
-                f"{rank_title(rank, name, self.best_seg)}\n"
+                f"{rank_title(rank, total, name, self.best_seg)}\n"
                 f"{found.sum()} agreed / {is_cell.sum()} cells / "
                 f"{len(pixels)} ROIs, consensus {scores[name]:.2f}",
             )
@@ -1183,36 +1225,46 @@ class Search:
                     overlay[ypix, xpix] = red
             ax.imshow(overlay)
 
-        def draw_runs(names, n_cols, size, path, title=None):
-            n_rows = math.ceil(len(names) / n_cols)
+        def draw_runs(ranks, n_cols, size, path, title=None):
+            """Draw the runs of these ranks; None leaves a panel empty."""
+            n_rows = math.ceil(len(ranks) / n_cols)
+            # Constrained layout leaves room for each panel's title
             figure, axes = plt.subplots(
                 n_rows,
                 n_cols,
-                figsize=(size * n_cols, size * n_rows + 1),
+                figsize=(size * n_cols, (size + 1) * n_rows + 0.5),
                 squeeze=False,
+                layout="constrained",
             )
-            for rank, (ax, name) in enumerate(zip(axes.flat, names), start=1):
-                draw(ax, rank, name)
+            for ax, rank in zip(axes.flat, ranks):
+                if rank is not None:
+                    draw(ax, rank, self.seg_table.index[rank - 1])
             for ax in axes.flat:
                 ax.axis("off")
             if title:
-                figure.suptitle(title, fontsize=12)
-                # Room at the top for the figure's title
-                figure.tight_layout(rect=(0, 0, 1, 0.9))
-            else:
-                figure.tight_layout()
+                figure.suptitle(title, fontsize=14)
             save_figure(figure, path)
 
-        names = list(self.seg_table.index)
         draw_runs(
-            names, min(3, len(names)), 6, self.figures_folder / "rois.png"
+            list(range(1, total + 1)),
+            min(3, total),
+            6,
+            self.figures_folder / "rois.png",
         )
+        # The 5 best runs in a row, and the 5 worst below, for comparison
+        best, worst = best_and_worst(total)
+        title = "The best detection runs, by consensus"
+        ranks = list(best)
+        if worst:
+            title += " (top), and the worst (bottom)"
+            # The worst start a new row; empty panels fill the rest
+            ranks += worst + [None] * (len(best) - len(worst))
         draw_runs(
-            names[:5],
-            min(5, len(names)),
+            ranks,
+            len(best),
             6,
             self.figures_folder / "best_detection.png",
-            "The 5 best detection runs, by consensus",
+            title,
         )
 
     # ---- Stage 3: neuropil, fluorescence and dF/F
@@ -1504,14 +1556,23 @@ class Search:
         threshold = self.inputs["classifier_threshold"]
         support = self.inputs["consensus_support"]
         overlap = self.inputs["consensus_iou"]
-        mc_top = top_list(
+        mc_best, mc_worst = best_and_worst(len(self.mc_table))
+        seg_best, seg_worst = best_and_worst(len(self.seg_table))
+        mc_lists = ranked_lists(
             self.mc_table,
             self.best_mc,
             "frame_correlation",
             "frame correlation",
+            mc_best,
+            mc_worst,
         )
-        seg_top = top_list(
-            self.seg_table, self.best_seg, "consensus", "consensus"
+        seg_lists = ranked_lists(
+            self.seg_table,
+            self.best_seg,
+            "consensus",
+            "consensus",
+            seg_best,
+            seg_worst,
         )
 
         return f"""# Parameter search: {self.search_name}
@@ -1552,11 +1613,11 @@ reused.
 
 Chosen: `{self.best_mc}`.
 
-The 5 best runs, by frame correlation:
+Ranked by frame correlation:
 
-{mc_top}
+{mc_lists}
 
-![The 5 best motion correction runs](figures/best_motion_correction.png)
+![The best and the worst runs](figures/best_motion_correction.png)
 
 - **frame_correlation**: the mean correlation of each frame with the mean
   image, on the area every run kept in view. Higher means the frames line up
@@ -1577,11 +1638,11 @@ The 5 best runs, by frame correlation:
 
 Chosen: `{self.best_seg}`, on the movie chosen in step 1.
 
-The 5 best runs, by consensus (see below):
+Ranked by consensus (see below):
 
-{seg_top}
+{seg_lists}
 
-![The 5 best detection runs, numbered](figures/best_detection.png)
+![The best and the worst runs](figures/best_detection.png)
 
 An ROI counts as a cell when suite2p's classifier gives it a probability of
 at least {threshold}. The `cells_p` columns give the count at other
@@ -1622,8 +1683,9 @@ on are in red.
 - `motion_correction.csv`, `detection.csv`, `traces.csv`: the tables above,
   unrounded.
 - `figures/`: the figures above. `best_motion_correction.png` and
-  `best_detection.png` show the 5 best runs of each step, numbered; the other
-  figures show every run, numbered by rank.
+  `best_detection.png` show the 5 best runs of each step and, below them, the
+  5 worst, for comparison; the other figures show every run. Every run is
+  numbered by its rank.
 - The runs themselves are in `{self.run_root.resolve()}`: each motion
   correction run's motion, the chosen run's registered movie, and the ROIs and
   traces.
