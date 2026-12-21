@@ -34,6 +34,7 @@ movie is written out, for detection.
 """
 
 import argparse
+import gc
 import itertools
 import json
 import math
@@ -940,32 +941,29 @@ class Search:
         for settings in self.run_list("motion"):
             name = run_name(settings)
             seconds = self.motion_run(name)
-            registered, motion = self.registered(name)
             runs[name] = {
                 "folder": self.motion_folder(name),
                 "settings": settings,
                 "seconds": seconds,
-                # Registered as frames are read, so no movie is written
-                "registered": registered,
-                "motion": motion,
             }
 
+        # One run at a time, keeping only its mean image, valid region and
+        # correlations: a run's motion and registered view can take many GB
         say("Scoring the registered movies")
-        for run in runs.values():
+        for name, run in runs.items():
             run["cache"] = self._score_cache(run["folder"]) or {}
-            if "mean" in run["cache"]:
-                run["mean"] = run["cache"]["mean"]
-            else:
-                run["mean"] = mean_image(run["registered"])
+            if {"mean", "yrange", "xrange"} <= run["cache"].keys():
+                for key in ("mean", "yrange", "xrange"):
+                    run[key] = run["cache"][key]
+                continue
+            # Registered as frames are read, so no movie is written
+            registered, motion = self.registered(name)
+            run["mean"] = mean_image(registered)
             shape = run["mean"].shape
-            run["yrange"] = _common_range(run["motion"].yranges) or [
-                0,
-                shape[0],
-            ]
-            run["xrange"] = _common_range(run["motion"].xranges) or [
-                0,
-                shape[1],
-            ]
+            run["yrange"] = _common_range(motion.yranges) or [0, shape[0]]
+            run["xrange"] = _common_range(motion.xranges) or [0, shape[1]]
+            del registered, motion
+            gc.collect()
         # The region in view in every run
         y0, y1 = (
             max(r["yrange"][0] for r in runs.values()),
@@ -982,13 +980,18 @@ class Search:
             if run["cache"].get("crop") == (y0, y1, x0, x1):
                 run["correlations"] = run["cache"]["correlations"]
             else:
+                registered, _ = self.registered(name)
                 run["correlations"] = frame_correlations(
-                    run["registered"], run["mean"], crop
+                    registered, run["mean"], crop
                 )
+                del registered
+                gc.collect()
             with open(run["folder"] / "scores.pkl", "wb") as file:
                 pickle.dump(
                     {
                         "mean": run["mean"],
+                        "yrange": run["yrange"],
+                        "xrange": run["xrange"],
                         "crop": (y0, y1, x0, x1),
                         "correlations": run["correlations"],
                     },
