@@ -16,7 +16,7 @@ and saves the same results as ``python parameter_search/search.py``, but runs
 the runs of each stage side by side:
 
     frames ─► motion_run (each) ─► choose_motion ─► movie
-          ─► detection_run / caiman_run (each) ─► choose_detection
+          ─► detection_run (each) ─► choose_detection
           ─► trace_run (each) ─► report
 
 The choose steps are checkpoints: they pick the best run of their stage, or
@@ -38,9 +38,7 @@ search = Search(config["inputs"])
 ROOT = search.run_root
 
 MOTION = [run_name(s) for s in search.run_list("motion")]
-DETECTION = search.run_list("detection")
-SUITE2P = [run_name(s) for s in DETECTION if s["algorithm"] != "caiman"]
-CAIMAN = [run_name(s) for s in DETECTION if s["algorithm"] == "caiman"]
+DETECTION = [run_name(s) for s in search.run_list("detection")]
 TRACES = [run_name(s) for s in search.run_list("traces")]
 
 # The channels copied once before motion correction: the one processed and
@@ -105,7 +103,7 @@ def chosen(stage):
 
 wildcard_constraints:
     mc=one_of(MOTION),
-    seg=one_of(SUITE2P + CAIMAN),
+    seg=one_of(DETECTION),
     trace=one_of(TRACES),
     channel=one_of(CHANNELS),
 
@@ -151,32 +149,9 @@ rule movie:
         search.write_movie(wildcards.mc)
 
 
-rule caiman_movie:
-    input:
-        done("motion_correction", "{mc}", "movie"),
-    output:
-        done("caiman", "{mc}", "movie.npy"),
-    run:
-        search.caiman_movie(wildcards.mc)
-
-
 rule detection_run:
-    wildcard_constraints:
-        seg=one_of(SUITE2P),
     input:
         done("motion_correction", "{mc}", "movie"),
-    output:
-        done("segmentation", "{mc}", "{seg}"),
-    run:
-        search.detection_run(wildcards.mc, wildcards.seg)
-
-
-rule caiman_run:
-    wildcard_constraints:
-        seg=one_of(CAIMAN),
-    input:
-        done("motion_correction", "{mc}", "movie"),
-        done("caiman", "{mc}", "movie.npy"),
     output:
         done("segmentation", "{mc}", "{seg}"),
     run:
@@ -186,8 +161,8 @@ rule caiman_run:
 checkpoint choose_detection:
     input:
         lambda wildcards: [
-            done("segmentation", chosen("motion")["mc"], run_name(settings))
-            for settings in DETECTION
+            done("segmentation", chosen("motion")["mc"], seg)
+            for seg in DETECTION
         ],
         DETECTION_CHOICES,
     output:

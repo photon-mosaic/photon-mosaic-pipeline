@@ -37,10 +37,8 @@ import argparse
 import itertools
 import json
 import math
-import os
 import pickle
 import shutil
-import subprocess
 import textwrap
 import time
 import warnings
@@ -59,7 +57,6 @@ import sparse  # noqa: E402
 import yaml  # noqa: E402
 from photon_mosaic import create_roi_analyzer, load  # noqa: E402
 from photon_mosaic.core import Motion  # noqa: E402
-from photon_mosaic.core.numpyimaging import NumpyRois  # noqa: E402
 from photon_mosaic.preprocessing import (  # noqa: E402
     compute_motion,
     register_motion,
@@ -125,13 +122,6 @@ DEFAULT_INPUTS = {
     # Only run some of the runs: run names per stage, e.g.
     # {"motion": [...], "detection": [...], "traces": [...]}. None: all
     "runs": None,
-    # CaImAn's CNMF as more detection runs, with photon-mosaic's
-    # examples/run_caiman.py: the Python of a CaImAn environment and the path
-    # of the script. None: no CaImAn runs
-    "caiman_python": None,
-    "caiman_script": None,
-    # Run CaImAn on only the first frames of the movie. None: every frame
-    "caiman_max_frames": None,
     # A region to estimate the motion from, [[y0, y1], [x0, x1]], for one
     # more run
     "bounds": None,
@@ -302,47 +292,6 @@ def detection_runs(cellpose_img):
             spatial_scale=[1, 2],
         )
     )
-
-
-def caiman_runs():
-    """CaImAn's CNMF, with photon-mosaic's run_caiman.py and its corr_pnr
-    initialisation: a base run, then one setting at a time.
-
-    gSig is a cell's expected half-width in pixels; min_corr and min_pnr are
-    how correlated with its neighbours, and how far above its noise, a pixel
-    must be to seed a cell; max_components caps the number of cells.
-    """
-    base = {
-        "algorithm": "caiman",
-        "gSig": 5,
-        "min_corr": 0.8,
-        "min_pnr": 4.5,
-        "max_components": 300,
-    }
-    return unique(
-        [base]
-        + vary(base, gSig=[3, 7, 9], min_corr=[0.7, 0.9], min_pnr=[3.0, 6.0])
-    )
-
-
-def caiman_rois(result, shape, sampling_frequency):
-    """Photon-mosaic ROIs from run_caiman.py's result. Every component counts
-    as a cell: run_caiman.py doesn't evaluate them.
-
-    CaImAn's footprints have long, faint tails: each keeps the pixels above
-    a fifth of its peak, as CaImAn's own contours do.
-    """
-    data = np.load(result)
-    A = np.asarray(data["A"])
-    masks = np.zeros((A.shape[1], *shape), np.float32)
-    for k in range(A.shape[1]):
-        weights = A[:, k].reshape(shape, order="F").astype(np.float32)
-        weights[weights < 0.2 * weights.max()] = 0
-        masks[k] = weights
-    rois = NumpyRois(sparse.COO.from_numpy(masks), sampling_frequency)
-    rois.set_property("iscell", np.ones(A.shape[1], bool))
-    rois.set_property("iscell_probability", np.ones(A.shape[1]))
-    return rois
 
 
 def trace_runs():
@@ -843,8 +792,6 @@ class Search:
             runs = motion_runs(self.inputs["bounds"])
         elif stage == "detection":
             runs = detection_runs(self.inputs["cellpose_img"])
-            if self.inputs["caiman_python"]:
-                runs += caiman_runs()
         else:
             runs = trace_runs()
         keep = (self.inputs["runs"] or {}).get(stage)
@@ -1129,89 +1076,16 @@ class Search:
         settings = self.settings_of("detection", name)
         folder = self.seg_folder(mc, name)
         say(f"Detection: {name}")
-        if settings["algorithm"] == "caiman":
-            run = lambda: self._run_caiman(folder, settings, mc)  # noqa: E731
-        else:
-            run = lambda: detect_rois(  # noqa: E731
+        return self.run_once(
+            folder,
+            lambda: detect_rois(
                 self.movie_folder(mc),
                 folder,
                 method=self.seg_config["method"],
                 settings={**self.seg_config["settings"], **settings},
-            )
-        return self.run_once(folder, run, settings)
-
-    def caiman_movie(self, mc):
-        """The registered movie of motion correction run mc as a (frames,
-        height, width) .npy file, which photon-mosaic's run_caiman.py reads,
-        written once and shared by the CaImAn runs.
-        """
-        path = self.run_root / "caiman" / mc / "movie.npy"
-
-        def write():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            movie = load(self.movie_folder(mc))
-            frames = movie.get_total_frames()
-            tmp = path.with_name("movie.tmp.npy")
-            # Plain ints: numpy 2 writes numpy ints into the file's header as
-            # np.int64(...), which numpy can't read back
-            shape = (int(frames), *(int(n) for n in movie.shape[:2]))
-            out = np.lib.format.open_memmap(
-                tmp, mode="w+", dtype=movie.get_dtype(), shape=shape
-            )
-            for start in range(0, frames, 500):
-                end = min(start + 500, frames)
-                out[start:end] = movie.get_series(start, end)[..., 0]
-            out.flush()
-            del out
-            # Renamed once complete, so an interruption leaves no damaged file
-            tmp.replace(path)
-
-        self.run_once(path, write, {"movie": mc})
-        return path
-
-    def _run_caiman(self, folder, settings, mc):
-        """Detect cells with CaImAn's CNMF (corr_pnr initialisation), by
-        running photon-mosaic's examples/run_caiman.py in the CaImAn
-        environment, and save its components as the run's ROIs.
-        """
-        script = self.inputs["caiman_script"]
-        if not script:
-            raise ValueError(
-                "Set caiman_script to photon-mosaic's examples/run_caiman.py"
-            )
-        movie = self.caiman_movie(mc)
-        folder.mkdir(parents=True, exist_ok=True)
-        # Named after the run: CaImAn names its working files after it, so
-        # runs side by side don't overwrite each other's
-        result = folder / f"{folder.name}.npz"
-        imaging = load(self.movie_folder(mc))
-        processes = os.environ.get("SLURM_CPUS_PER_TASK") or os.cpu_count()
-        command = [
-            self.inputs["caiman_python"], str(script),
-            "--mode", "corr_pnr",
-            "--movie", str(movie),
-            "--out", str(result),
-            "--fs", str(imaging.sampling_frequency),
-            "--gSig", str(settings["gSig"]),
-            "--min-corr", str(settings["min_corr"]),
-            "--min-pnr", str(settings["min_pnr"]),
-            "--max-components", str(settings["max_components"]),
-            "--n-processes", str(processes),
-        ]  # fmt: skip
-        if self.inputs["caiman_max_frames"]:
-            command += ["--max-frames", str(self.inputs["caiman_max_frames"])]
-        try:
-            subprocess.run(command, check=True, cwd=folder)
-        finally:
-            # CaImAn's float32 working copies of the movie, one per run
-            for place in (movie.parent, folder):
-                for leftover in place.glob(f"{result.stem}_*"):
-                    if leftover.suffix in (".mmap", ".npy"):
-                        leftover.unlink()
-        rois = caiman_rois(
-            result, imaging.shape[:2], imaging.sampling_frequency
+            ),
+            settings,
         )
-        rois.save(format="binary", folder=folder / "rois", overwrite=True)
 
     def detection(self):
         """Run every detection run not done yet on the chosen registered
@@ -1520,9 +1394,6 @@ class Search:
                 },
             },
         }
-        if self.seg_run_settings[self.best_seg]["algorithm"] == "caiman":
-            # The pipeline has no CaImAn detection: keep the config's
-            config["segmentation"] = self.seg_config
         trace_settings = self.trace_run_settings.get(self.best_traces, {})
         for step, key in CONFIG_KEYS.items():
             config[key] = self.step_params(trace_settings, step)
@@ -1594,22 +1465,6 @@ class Search:
                 f"The ΔF/F baseline window ({win_baseline:g} s) is longer "
                 "than the test recording, so each ROI's baseline is a "
                 "single value and the ΔF/F settings are only roughly tested."
-            )
-        if self.seg_run_settings[self.best_seg]["algorithm"] == "caiman":
-            caveats.append(
-                f"The chosen detection run, {self.best_seg}, is CaImAn's "
-                "CNMF, which the pipeline can't run: config.yaml keeps the "
-                "config's segmentation settings. Using CaImAn's cells in the "
-                "pipeline needs a CNMF backend in photon-mosaic."
-            )
-        if any(
-            s["algorithm"] == "caiman" for s in self.seg_run_settings.values()
-        ):
-            caveats.append(
-                "CaImAn's runs count every component as a cell: "
-                "photon-mosaic's run_caiman.py doesn't evaluate them, so "
-                "their cells aren't filtered as suite2p's classifier filters "
-                "suite2p's."
             )
         if self.trace_table is None:
             caveats.append(

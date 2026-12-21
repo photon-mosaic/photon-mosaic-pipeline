@@ -40,19 +40,6 @@ device: cuda
 # ("max_proj / meanImg"), and cellpose then finds no cells.
 cellpose_img: meanImg
 
-# CaImAn's CNMF as more detection runs, with photon-mosaic's
-# examples/run_caiman.py (corr_pnr initialisation), run in a separate CaImAn
-# environment, since CaImAn's packages clash with suite2p's. Make it once with:
-#   conda create -n caiman -c conda-forge caiman
-# Leave caiman_python empty for no CaImAn runs. The pipeline can't run
-# CaImAn's detection, so if a CaImAn run is chosen, config.yaml keeps the
-# config's segmentation settings.
-caiman_python:
-caiman_script:
-# CaImAn fits the whole field of view at once: run it on fewer frames if
-# it's too slow or runs out of memory (empty: every frame)
-caiman_max_frames:
-
 # Only run some of the runs, by name per stage, e.g. for a quick test:
 # runs:
 #   motion: [nonrigid-False]

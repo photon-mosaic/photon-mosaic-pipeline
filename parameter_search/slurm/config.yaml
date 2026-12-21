@@ -31,11 +31,6 @@ set-resources:
   detection_run:
     slurm_partition: "gpu"
     gres: "gpu:1"
-  # CaImAn runs on CPUs, in parallel processes
-  caiman_run:
-    cpus_per_task: 16
-    mem_mb: 64000
-    runtime: 600
   # Scores and figures for every run: no GPU, but more memory
   choose_motion:
     mem_mb: 64000
