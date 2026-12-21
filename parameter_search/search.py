@@ -35,11 +35,13 @@ movie is written out, for detection.
 
 import argparse
 import gc
+import inspect
 import itertools
 import json
 import math
 import pickle
 import shutil
+import sys
 import textwrap
 import time
 import warnings
@@ -120,6 +122,11 @@ DEFAULT_INPUTS = {
     # The image cellpose segments: "max_proj / meanImg", "meanImg" or
     # "max_proj"
     "cellpose_img": "max_proj / meanImg",
+    # The cellpose models to try: every diameter run is done with each, and
+    # the other cellpose runs with the first. Choosing a model needs a
+    # photon-mosaic that supports it (e.g. its add-cpsamv2 branch); check with
+    # --check
+    "cellpose_models": ["cpsam"],
     # Only run some of the runs: run names per stage, e.g.
     # {"motion": [...], "detection": [...], "traces": [...]}. None: all
     "runs": None,
@@ -250,8 +257,10 @@ def motion_runs(bounds):
     )
 
 
-def detection_runs(cellpose_img):
-    """The detection runs: suite2p's cellpose and sparsery."""
+def detection_runs(cellpose_img, cellpose_models=("cpsam",)):
+    """The detection runs: suite2p's cellpose, with each model, and
+    sparsery.
+    """
     other_imgs = [
         img
         for img in ("max_proj / meanImg", "meanImg", "max_proj")
@@ -259,6 +268,7 @@ def detection_runs(cellpose_img):
     ]
     cellpose = {
         "algorithm": "cellpose",
+        "cellpose_model": cellpose_models[0],
         "cellpose_img": cellpose_img,
         "diameter": [16, 16],
     }
@@ -266,6 +276,7 @@ def detection_runs(cellpose_img):
     return unique(
         grid(
             algorithm=["cellpose"],
+            cellpose_model=list(cellpose_models),
             cellpose_img=[cellpose_img],
             diameter=[[8, 8], [12, 12], [16, 16], [20, 20], [30, 30]],
         )
@@ -814,7 +825,9 @@ class Search:
         if stage == "motion":
             runs = motion_runs(self.inputs["bounds"])
         elif stage == "detection":
-            runs = detection_runs(self.inputs["cellpose_img"])
+            runs = detection_runs(
+                self.inputs["cellpose_img"], self.inputs["cellpose_models"]
+            )
         else:
             runs = trace_runs()
         keep = (self.inputs["runs"] or {}).get(stage)
@@ -1726,6 +1739,47 @@ correlations but breaks more baselines.
 ![The same example cells in every run](figures/example_traces.png)
 """
 
+    def check(self):
+        """Check every run's settings, and the config's, against the
+        installed photon-mosaic, without running anything. Return the
+        problems found.
+        """
+        problems = check_config(self.config)
+        motion_classes, segmentation, unsupported, extensions = (
+            _settings_classes()
+        )
+        for settings in self.run_list("motion"):
+            method, method_settings = self.mc_method_and_settings(settings)
+            problems += _attempt(
+                f"motion run {run_name(settings)}",
+                lambda: motion_classes[method](**method_settings),
+            )
+        for settings in self.run_list("detection"):
+            problems += _attempt(
+                f"detection run {run_name(settings)}",
+                lambda: _check_segmentation(
+                    segmentation,
+                    unsupported,
+                    {**self.seg_config["settings"], **settings},
+                ),
+            )
+        for settings in self.run_list("traces"):
+            steps = ["fluorescence", "df_over_f"]
+            steps.append(
+                "background" if "background" in settings else "neuropil"
+            )
+            for step in steps:
+                params = (
+                    settings["background"]
+                    if step == "background"
+                    else self.step_params(settings, step)
+                )
+                problems += _attempt(
+                    f"trace run {run_name(settings)} ({step})",
+                    lambda: _check_extension(extensions[step], params),
+                )
+        return problems
+
     def run(self):
         frames = (
             f"first {self.num_frames} frames"
@@ -1786,14 +1840,155 @@ def results_table(table, chosen):
     return markdown_table(["chosen", "run", *table.columns], rows)
 
 
+# --------------------------------------------------------------------------- #
+# Checks against the installed photon-mosaic
+# --------------------------------------------------------------------------- #
+
+
+def _settings_classes():
+    """The installed photon-mosaic's settings classes: the motion correction
+    backends', suite2p detection's (with the settings it doesn't support
+    changing) and the trace steps'.
+    """
+    from photon_mosaic.core import roianalyzer_core_extensions as extensions
+    from photon_mosaic.preprocessing import (
+        NormcorreRegistrationSettings,
+        Suite2pRegistrationSettings,
+    )
+    from photon_mosaic.segmentation import suite2p_segmentation
+
+    motion = {
+        "suite2p": Suite2pRegistrationSettings,
+        "normcorre": NormcorreRegistrationSettings,
+    }
+    steps = {
+        "neuropil": extensions.NeuropilExtension,
+        "background": extensions.BackgroundExtension,
+        "fluorescence": extensions.FluorescenceExtension,
+        "df_over_f": extensions.DfOverFExtension,
+    }
+    return (
+        motion,
+        suite2p_segmentation.Suite2pSegmentationSettings,
+        getattr(suite2p_segmentation, "_UNSUPPORTED", ()),
+        steps,
+    )
+
+
+def _attempt(label, check):
+    """Run one check; return its problem, if any, as a list of one line."""
+    try:
+        check()
+    except Exception as error:
+        # A settings class's error: each rejected setting and why
+        errors = getattr(error, "errors", None)
+        if callable(errors):
+            message = "; ".join(
+                f"{'.'.join(map(str, e['loc'])) or 'settings'}: {e['msg']}"
+                for e in errors()
+            )
+        else:
+            message = str(error).strip().splitlines()[-1]
+        return [f"{label}: {message}"]
+    return []
+
+
+def _check_segmentation(settings_class, unsupported, settings):
+    """Validate detection settings as suite2p detection does when it runs,
+    including the settings it refuses to change from their default.
+    """
+    validated = settings_class(**settings)
+    changed = [
+        name
+        for name in unsupported
+        if getattr(validated, name)
+        != settings_class.model_fields[name].default
+    ]
+    if changed:
+        raise ValueError(
+            f"the installed photon-mosaic doesn't support changing {changed}"
+        )
+
+
+def _check_extension(extension, params):
+    """Check a trace step's parameters against what the step accepts."""
+    inspect.signature(extension._set_params).bind(None, **params)
+
+
+def check_config(config):
+    """Check a pipeline config's motion correction, detection and trace
+    settings against the installed photon-mosaic. Return the problems.
+    """
+    motion_classes, segmentation, unsupported, extensions = _settings_classes()
+    problems = []
+    motion = config["motion_correction"]
+    method = motion.get("method", "suite2p")
+    if method not in motion_classes:
+        problems.append(f"config motion_correction: unknown method {method!r}")
+    else:
+        problems += _attempt(
+            "config motion_correction.settings",
+            lambda: motion_classes[method](**(motion.get("settings") or {})),
+        )
+    seg_settings = dict(config["segmentation"].get("settings") or {})
+    problems += _attempt(
+        "config segmentation.settings",
+        lambda: _check_segmentation(segmentation, unsupported, seg_settings),
+    )
+    for step, key in CONFIG_KEYS.items():
+        params = config.get(key) or {}
+        problems += _attempt(
+            f"config {key}", lambda: _check_extension(extensions[step], params)
+        )
+    return problems
+
+
+def report_check(problems, what):
+    """Print the check's result, and exit with an error if it found any."""
+    from importlib.metadata import version as package_version
+
+    say(f"photon-mosaic {package_version('photon-mosaic')}")
+    if not problems:
+        say(f"OK: {what} are all accepted by the installed photon-mosaic.")
+        return
+    say(f"{len(problems)} problem(s) in {what}:")
+    for problem in problems:
+        say(f"  - {problem}")
+    sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "inputs",
+        nargs="?",
         help="The YAML file of the search's inputs, e.g. "
         "parameter_search/inputs.yaml",
     )
-    Search(parser.parse_args().inputs).run()
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Only check every run's settings, and the config's, against the "
+        "installed photon-mosaic; run nothing",
+    )
+    parser.add_argument(
+        "--check-config",
+        metavar="CONFIG",
+        help="Only check a pipeline config.yaml against the installed "
+        "photon-mosaic, e.g. one a search saved, before running the pipeline",
+    )
+    args = parser.parse_args()
+    if args.check_config:
+        config = yaml.safe_load(Path(args.check_config).read_text())
+        report_check(
+            check_config(config), f"the settings of {args.check_config}"
+        )
+    elif args.inputs is None:
+        parser.error("give the inputs file, or --check-config CONFIG")
+    elif args.check:
+        report_check(Search(args.inputs).check(), "the runs' settings")
+    else:
+        Search(args.inputs).run()
 
 
 if __name__ == "__main__":

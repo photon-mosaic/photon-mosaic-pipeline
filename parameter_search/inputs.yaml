@@ -4,6 +4,12 @@
 #   python parameter_search/search.py parameter_search/inputs.yaml
 #   sbatch parameter_search/search.sbatch parameter_search/inputs.yaml   (on the cluster)
 #
+# Before running, check every run's settings against the photon-mosaic that's
+# installed (seconds; runs nothing):
+#   python parameter_search/search.py parameter_search/inputs.yaml --check
+# and a pipeline config before running the pipeline with it:
+#   python parameter_search/search.py --check-config path/to/config.yaml
+#
 # An input left out keeps its default (see DEFAULT_INPUTS in search.py).
 # Paths must be absolute.
 
@@ -39,6 +45,11 @@ device: cuda
 # outliers from the stim light fill the max projection of suite2p's default
 # ("max_proj / meanImg"), and cellpose then finds no cells.
 cellpose_img: meanImg
+
+# The cellpose models to try: every diameter run is done with each, and the
+# other cellpose runs with the first. Choosing a model needs a photon-mosaic
+# that supports it (its add-cpsamv2 branch); with the dev version, keep [cpsam]
+cellpose_models: [cpsam]
 
 # Only run some of the runs, by name per stage, e.g. for a quick test:
 # runs:
